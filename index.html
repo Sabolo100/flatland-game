@@ -1,0 +1,2419 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>FLATLAND: The Fog of Sides</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{background:#000;overflow:hidden;font-family:Georgia,serif;cursor:none}
+canvas{display:block}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+// ============================================================
+// FLATLAND: THE FOG OF SIDES
+// A game based on "Flatland" by Edwin A. Abbott (1884)
+// ============================================================
+
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+
+// Off-screen canvases
+const flatCanvas = document.createElement('canvas');
+const flatCtx = flatCanvas.getContext('2d');
+const stripCanvas = document.createElement('canvas');
+const stripCtx = stripCanvas.getContext('2d');
+
+// ============================================================
+// CONFIGURATION
+// ============================================================
+const CFG = {
+    FLAT_W: 540,
+    FLAT_H: 270,
+    FOV: 4.2,          // ~240 degrees
+    RAY_COUNT: 540,
+    FOG_BASE: 0.005,
+    PLAYER_SPEED: 160,
+    PLAYER_ROT: 2.8,
+    PLAYER_RADIUS: 8,
+    RECOG_RANGE: 130,
+    RECOG_BINS: 16,
+    INTERACT_RANGE: 80,
+    COLORS: {
+        amber: '#d4a050',
+        amberBright: '#ffcc66',
+        amberDim: '#8a6020',
+        danger: '#ff4444',
+        success: '#66cc66',
+        spacelandBg: '#0a0a2e',
+    },
+    RANK_NAMES: ['Line', 'Triangle', 'Square', 'Pentagon', 'Hexagon', 'Circle'],
+    SHAPE_COLORS: ['#ff3366', '#ff6633', '#3399ff', '#33cc66', '#9966ff', '#ffcc00'],
+};
+
+flatCanvas.width = CFG.FLAT_W;
+flatCanvas.height = CFG.FLAT_H;
+stripCanvas.width = CFG.FLAT_W;
+stripCanvas.height = 1;
+
+// ============================================================
+// MATH UTILITIES
+// ============================================================
+function dist(x1, y1, x2, y2) { return Math.hypot(x2-x1, y2-y1); }
+function lerp(a, b, t) { return a + (b - a) * t; }
+function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+function normalizeAngle(a) { while (a < -Math.PI) a += Math.PI*2; while (a > Math.PI) a -= Math.PI*2; return a; }
+
+function raySegIntersect(ox, oy, dx, dy, ax, ay, bx, by) {
+    const ex = bx - ax, ey = by - ay;
+    const crossDE = dx * ey - dy * ex;
+    if (Math.abs(crossDE) < 1e-10) return -1;
+    const vx = ax - ox, vy = ay - oy;
+    const t = (vx * ey - vy * ex) / crossDE;
+    const s = (vx * dy - vy * dx) / crossDE;
+    if (t > 0.1 && s >= 0 && s <= 1) return t;
+    return -1;
+}
+
+function pointSegDist(px, py, ax, ay, bx, by) {
+    const dx = bx-ax, dy = by-ay;
+    const len2 = dx*dx + dy*dy;
+    if (len2 === 0) return dist(px, py, ax, ay);
+    let t = clamp(((px-ax)*dx + (py-ay)*dy) / len2, 0, 1);
+    return dist(px, py, ax + t*dx, ay + t*dy);
+}
+
+function createRegularPoly(cx, cy, sides, radius, rot = 0) {
+    const v = [];
+    for (let i = 0; i < sides; i++) {
+        const a = rot + (2*Math.PI*i)/sides - Math.PI/2;
+        v.push({ x: cx + radius*Math.cos(a), y: cy + radius*Math.sin(a) });
+    }
+    return v;
+}
+
+function createIrregularPoly(cx, cy, sides, baseRadius) {
+    const v = [];
+    for (let i = 0; i < sides; i++) {
+        const a = (2*Math.PI*i)/sides - Math.PI/2;
+        const r = baseRadius * (0.5 + Math.random() * 1.0);
+        v.push({ x: cx + r*Math.cos(a), y: cy + r*Math.sin(a) });
+    }
+    return v;
+}
+
+function updatePolyPosition(entity) {
+    if (entity.type === 'line') {
+        const hlen = entity.size / 2;
+        entity.vertices = [
+            { x: entity.x - hlen*Math.cos(entity.rotation), y: entity.y - hlen*Math.sin(entity.rotation) },
+            { x: entity.x + hlen*Math.cos(entity.rotation), y: entity.y + hlen*Math.sin(entity.rotation) }
+        ];
+    } else if (entity.type === 'irregular') {
+        // Don't regenerate - just translate
+        const dx = entity.x - entity._lastX;
+        const dy = entity.y - entity._lastY;
+        for (const v of entity.vertices) { v.x += dx; v.y += dy; }
+        entity._lastX = entity.x;
+        entity._lastY = entity.y;
+    } else {
+        const sides = entity.sides;
+        entity.vertices = createRegularPoly(entity.x, entity.y, sides, entity.size, entity.rotation);
+    }
+}
+
+function wrapText(ctx, text, x, y, maxW, lineH) {
+    const words = text.split(' ');
+    let line = '', cy = y;
+    for (const w of words) {
+        const test = line + w + ' ';
+        if (ctx.measureText(test).width > maxW && line) {
+            ctx.fillText(line.trim(), x, cy);
+            line = w + ' '; cy += lineH;
+        } else { line = test; }
+    }
+    ctx.fillText(line.trim(), x, cy);
+    return cy + lineH;
+}
+
+// ============================================================
+// AUDIO ENGINE — Layered atmospheric sound design
+// ============================================================
+let audioCtx = null, masterGain = null;
+let audioReady = false;
+
+// Persistent audio layers
+const audio = {
+    // Ambient drone: low fundamental + harmonics through filters
+    droneOscs: [],
+    droneGain: null,
+    droneLfo: null,
+    droneLfoGain: null,
+    // Fog texture: filtered noise that breathes
+    fogNoise: null,
+    fogGain: null,
+    fogFilter: null,
+    fogLfo: null,
+    fogLfoGain: null,
+    // Proximity tones: per-shape oscillators that fade by distance
+    proxGains: [],   // reusable gain nodes
+    proxOscs: [],    // reusable oscillators
+    proxFilter: null,
+    proxMaster: null,
+    // Movement hum: subtle pitch shift when player moves
+    moveOsc: null,
+    moveGain: null,
+    // Spaceland music
+    spacelandOscs: [],
+    // Heartbeat for stealth
+    heartOsc: null,
+    heartGain: null,
+};
+
+function initAudio() {
+    if (audioReady) return;
+    try {
+        audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        const now = audioCtx.currentTime;
+
+        masterGain = audioCtx.createGain();
+        masterGain.gain.value = 0.30;
+        masterGain.connect(audioCtx.destination);
+
+        // ---- AMBIENT DRONE ----
+        // Low fundamental + detuned harmonics for richness
+        audio.droneGain = audioCtx.createGain();
+        audio.droneGain.gain.value = 0.10;
+        const droneFilter = audioCtx.createBiquadFilter();
+        droneFilter.type = 'lowpass';
+        droneFilter.frequency.value = 200;
+        droneFilter.Q.value = 1;
+        audio.droneGain.connect(droneFilter);
+        droneFilter.connect(masterGain);
+
+        const droneFreqs = [55, 55.3, 82.5, 110];  // root, slightly detuned root, fifth, octave
+        const droneVols  = [0.12, 0.08, 0.05, 0.03];
+        const droneTypes = ['sine', 'sine', 'sine', 'triangle'];
+        for (let i = 0; i < droneFreqs.length; i++) {
+            const o = audioCtx.createOscillator();
+            const g = audioCtx.createGain();
+            o.type = droneTypes[i];
+            o.frequency.value = droneFreqs[i];
+            g.gain.value = droneVols[i];
+            o.connect(g);
+            g.connect(audio.droneGain);
+            o.start();
+            audio.droneOscs.push({ osc: o, gain: g, baseFreq: droneFreqs[i] });
+        }
+
+        // LFO to slowly modulate drone volume (breathing)
+        audio.droneLfo = audioCtx.createOscillator();
+        audio.droneLfo.type = 'sine';
+        audio.droneLfo.frequency.value = 0.08; // very slow breath
+        audio.droneLfoGain = audioCtx.createGain();
+        audio.droneLfoGain.gain.value = 0.03;
+        audio.droneLfo.connect(audio.droneLfoGain);
+        audio.droneLfoGain.connect(audio.droneGain.gain);
+        audio.droneLfo.start();
+
+        // ---- FOG NOISE LAYER ----
+        // Filtered white noise that shifts and breathes
+        const bufSize = audioCtx.sampleRate * 2;
+        const noiseBuf = audioCtx.createBuffer(1, bufSize, audioCtx.sampleRate);
+        const noiseData = noiseBuf.getChannelData(0);
+        for (let i = 0; i < bufSize; i++) noiseData[i] = Math.random() * 2 - 1;
+
+        audio.fogNoise = audioCtx.createBufferSource();
+        audio.fogNoise.buffer = noiseBuf;
+        audio.fogNoise.loop = true;
+
+        audio.fogFilter = audioCtx.createBiquadFilter();
+        audio.fogFilter.type = 'bandpass';
+        audio.fogFilter.frequency.value = 300;
+        audio.fogFilter.Q.value = 3;
+
+        audio.fogGain = audioCtx.createGain();
+        audio.fogGain.gain.value = 0.025;
+
+        // LFO on filter cutoff — slowly sweeps the fog texture
+        audio.fogLfo = audioCtx.createOscillator();
+        audio.fogLfo.type = 'sine';
+        audio.fogLfo.frequency.value = 0.05;
+        audio.fogLfoGain = audioCtx.createGain();
+        audio.fogLfoGain.gain.value = 150;
+        audio.fogLfo.connect(audio.fogLfoGain);
+        audio.fogLfoGain.connect(audio.fogFilter.frequency);
+        audio.fogLfo.start();
+
+        audio.fogNoise.connect(audio.fogFilter);
+        audio.fogFilter.connect(audio.fogGain);
+        audio.fogGain.connect(masterGain);
+        audio.fogNoise.start();
+
+        // ---- PROXIMITY TONES ----
+        // 6 reusable oscillators for nearby shapes, filtered and soft
+        audio.proxFilter = audioCtx.createBiquadFilter();
+        audio.proxFilter.type = 'lowpass';
+        audio.proxFilter.frequency.value = 600;
+        audio.proxFilter.Q.value = 0.7;
+        audio.proxMaster = audioCtx.createGain();
+        audio.proxMaster.gain.value = 0.12;
+        audio.proxFilter.connect(audio.proxMaster);
+        audio.proxMaster.connect(masterGain);
+
+        for (let i = 0; i < 6; i++) {
+            const o = audioCtx.createOscillator();
+            const g = audioCtx.createGain();
+            o.type = 'sine';
+            o.frequency.value = 220;
+            g.gain.value = 0;
+            o.connect(g);
+            g.connect(audio.proxFilter);
+            o.start();
+            audio.proxOscs.push(o);
+            audio.proxGains.push(g);
+        }
+
+        // ---- MOVEMENT HUM ----
+        audio.moveOsc = audioCtx.createOscillator();
+        audio.moveGain = audioCtx.createGain();
+        audio.moveOsc.type = 'sine';
+        audio.moveOsc.frequency.value = 75;
+        audio.moveGain.gain.value = 0;
+        const moveFilter = audioCtx.createBiquadFilter();
+        moveFilter.type = 'lowpass';
+        moveFilter.frequency.value = 120;
+        audio.moveOsc.connect(audio.moveGain);
+        audio.moveGain.connect(moveFilter);
+        moveFilter.connect(masterGain);
+        audio.moveOsc.start();
+
+        // ---- HEARTBEAT (for stealth) ----
+        audio.heartOsc = audioCtx.createOscillator();
+        audio.heartGain = audioCtx.createGain();
+        audio.heartOsc.type = 'sine';
+        audio.heartOsc.frequency.value = 40;
+        audio.heartGain.gain.value = 0;
+        audio.heartOsc.connect(audio.heartGain);
+        audio.heartGain.connect(masterGain);
+        audio.heartOsc.start();
+
+        audioReady = true;
+    } catch(e) { console.warn('Audio init failed:', e); }
+}
+
+// Play a one-shot tone with envelope
+function playTone(freq, dur, vol = 0.06, type = 'sine', attack = 0.02) {
+    if (!audioCtx) return;
+    const now = audioCtx.currentTime;
+    const o = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    o.type = type;
+    o.frequency.value = freq;
+    g.gain.setValueAtTime(0, now);
+    g.gain.linearRampToValueAtTime(vol, now + attack);
+    g.gain.exponentialRampToValueAtTime(0.001, now + dur);
+    o.connect(g);
+    g.connect(masterGain);
+    o.start(now);
+    o.stop(now + dur + 0.05);
+}
+
+function playChord(freqs, dur, vol = 0.04, type = 'sine') {
+    for (const f of freqs) playTone(f, dur, vol, type, 0.05);
+}
+
+// ---- Sound effects ----
+
+function playSuccess() {
+    if (!audioCtx) return;
+    // Warm ascending arpeggio with soft triangle waves
+    playTone(392, 0.3, 0.07, 'triangle', 0.01);   // G4
+    setTimeout(() => playTone(494, 0.3, 0.07, 'triangle', 0.01), 80);  // B4
+    setTimeout(() => playTone(587, 0.4, 0.08, 'triangle', 0.01), 160); // D5
+    setTimeout(() => playTone(784, 0.6, 0.05, 'sine', 0.05), 250);     // G5 — soft high ring
+}
+
+function playFail() {
+    if (!audioCtx) return;
+    // Low dissonant cluster that fades
+    playTone(110, 0.5, 0.08, 'sawtooth', 0.01);
+    playTone(117, 0.5, 0.06, 'sine', 0.01);  // semitone dissonance
+    playTone(82, 0.7, 0.07, 'sine', 0.05);
+    // Filtered noise burst
+    setTimeout(() => {
+        const now = audioCtx.currentTime;
+        const bufSize = audioCtx.sampleRate;
+        const buf = audioCtx.createBuffer(1, bufSize, audioCtx.sampleRate);
+        const d = buf.getChannelData(0);
+        for (let i = 0; i < bufSize; i++) d[i] = (Math.random()*2-1) * Math.exp(-i/audioCtx.sampleRate * 8);
+        const src = audioCtx.createBufferSource();
+        src.buffer = buf;
+        const f = audioCtx.createBiquadFilter();
+        f.type = 'lowpass'; f.frequency.value = 400;
+        const g = audioCtx.createGain();
+        g.gain.value = 0.04;
+        src.connect(f); f.connect(g); g.connect(masterGain);
+        src.start();
+    }, 50);
+}
+
+function playRecognize() {
+    if (!audioCtx) return;
+    // Shimmering recognition — rising fifth with harmonics
+    playTone(330, 0.6, 0.05, 'sine', 0.05);     // E4
+    playTone(332, 0.6, 0.04, 'sine', 0.06);     // slightly detuned for shimmer
+    setTimeout(() => {
+        playTone(440, 0.5, 0.05, 'sine', 0.03);  // A4
+        playTone(443, 0.5, 0.04, 'sine', 0.04);
+    }, 100);
+    setTimeout(() => {
+        playTone(554, 0.6, 0.04, 'triangle', 0.05); // C#5
+        playTone(659, 0.8, 0.03, 'sine', 0.1);       // E5 — high shimmer tail
+    }, 200);
+}
+
+function playObserveTick() {
+    // Subtle tick when a new recognition angle is observed
+    if (!audioCtx) return;
+    playTone(800 + Math.random()*200, 0.06, 0.02, 'sine', 0.005);
+}
+
+function playNarrativeAdvance() {
+    if (!audioCtx) return;
+    playTone(440, 0.12, 0.03, 'sine', 0.005);
+    playTone(660, 0.15, 0.02, 'sine', 0.01);
+}
+
+function playChapterComplete() {
+    if (!audioCtx) return;
+    // Gentle descending resolution chord
+    playTone(523, 0.8, 0.04, 'sine', 0.1);     // C5
+    setTimeout(() => playTone(440, 0.8, 0.04, 'sine', 0.1), 200);   // A4
+    setTimeout(() => playTone(349, 1.0, 0.05, 'sine', 0.15), 400);  // F4
+    setTimeout(() => playTone(262, 1.5, 0.05, 'sine', 0.2), 600);   // C4
+}
+
+function playGlitch() {
+    if (!audioCtx) return;
+    const now = audioCtx.currentTime;
+    // Short noise burst with ring modulation feel
+    const o = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    o.type = 'square';
+    o.frequency.value = 40 + Math.random() * 200;
+    g.gain.setValueAtTime(0.06, now);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.15);
+    o.connect(g); g.connect(masterGain);
+    o.start(now); o.stop(now + 0.2);
+}
+
+// ---- Spaceland music: full harmonic choir ----
+function startSpacelandMusic() {
+    if (!audioCtx) return;
+    const now = audioCtx.currentTime;
+    // Slowly building major chord + octave doublings
+    // C major: C4, E4, G4, C5, E5, G5
+    const freqs  = [262, 330, 392, 523, 659, 784];
+    const vols   = [0.04, 0.035, 0.03, 0.035, 0.025, 0.02];
+    const types  = ['sine', 'sine', 'sine', 'triangle', 'sine', 'sine'];
+    const delays = [0, 0.5, 1.0, 1.5, 2.5, 3.5];  // staggered entry
+
+    // Fade down the drone and fog
+    if (audio.droneGain) audio.droneGain.gain.linearRampToValueAtTime(0.02, now + 3);
+    if (audio.fogGain) audio.fogGain.gain.linearRampToValueAtTime(0.005, now + 3);
+
+    for (let i = 0; i < freqs.length; i++) {
+        const o = audioCtx.createOscillator();
+        const g = audioCtx.createGain();
+        o.type = types[i];
+        o.frequency.value = freqs[i];
+        // Slight detuning for warmth
+        if (i % 2 === 1) o.frequency.value += 0.5;
+        g.gain.setValueAtTime(0, now);
+        g.gain.linearRampToValueAtTime(0, now + delays[i]);
+        g.gain.linearRampToValueAtTime(vols[i], now + delays[i] + 2);
+        o.connect(g); g.connect(masterGain);
+        o.start(now);
+        audio.spacelandOscs.push({ osc: o, gain: g });
+    }
+
+    // Add a subtle high shimmer
+    const shimmer = audioCtx.createOscillator();
+    const shimmerGain = audioCtx.createGain();
+    shimmer.type = 'sine';
+    shimmer.frequency.value = 1568; // G6
+    shimmerGain.gain.setValueAtTime(0, now);
+    shimmerGain.gain.linearRampToValueAtTime(0.008, now + 5);
+    // LFO on shimmer volume for twinkling
+    const shimLfo = audioCtx.createOscillator();
+    const shimLfoG = audioCtx.createGain();
+    shimLfo.type = 'sine'; shimLfo.frequency.value = 3;
+    shimLfoG.gain.value = 0.005;
+    shimLfo.connect(shimLfoG); shimLfoG.connect(shimmerGain.gain);
+    shimLfo.start(now);
+    shimmer.connect(shimmerGain); shimmerGain.connect(masterGain);
+    shimmer.start(now);
+    audio.spacelandOscs.push({ osc: shimmer, gain: shimmerGain });
+    audio.spacelandOscs.push({ osc: shimLfo, gain: shimLfoG });
+}
+
+function stopSpacelandMusic() {
+    if (!audioCtx) return;
+    const now = audioCtx.currentTime;
+    // Gradually fade and stop all spaceland oscillators
+    for (const s of audio.spacelandOscs) {
+        try {
+            s.gain.gain.cancelScheduledValues(now);
+            s.gain.gain.setValueAtTime(s.gain.gain.value, now);
+            s.gain.gain.linearRampToValueAtTime(0, now + 3);
+            s.osc.stop(now + 3.5);
+        } catch(e) {}
+    }
+    audio.spacelandOscs = [];
+    // Restore drone and fog
+    if (audio.droneGain) audio.droneGain.gain.linearRampToValueAtTime(0.10, now + 4);
+    if (audio.fogGain) audio.fogGain.gain.linearRampToValueAtTime(0.025, now + 4);
+}
+
+// ---- Per-frame audio updates ----
+
+function updateProximityAudio(entities, px, py) {
+    if (!audioCtx) return;
+    const now = audioCtx.currentTime;
+
+    // Sort entities by distance, take closest 6
+    const nearby = [];
+    for (const e of entities) {
+        const d = dist(px, py, e.x, e.y);
+        if (d < 250) nearby.push({ entity: e, dist: d });
+    }
+    nearby.sort((a, b) => a.dist - b.dist);
+
+    // Assign each nearby shape to a proximity oscillator
+    for (let i = 0; i < 6; i++) {
+        const targetVol = (i < nearby.length) ? Math.max(0, (1 - nearby[i].dist / 250)) * 0.06 : 0;
+        const targetFreq = (i < nearby.length) ? getShapeFreq(nearby[i].entity) : 220;
+
+        audio.proxGains[i].gain.linearRampToValueAtTime(targetVol, now + 0.15);
+        audio.proxOscs[i].frequency.linearRampToValueAtTime(targetFreq, now + 0.15);
+    }
+
+    // Shift drone pitch slightly based on overall proximity pressure
+    if (audio.droneOscs.length > 0) {
+        let pressure = 0;
+        for (const n of nearby) pressure += (1 - n.dist/250) * 0.5;
+        pressure = Math.min(1, pressure);
+        // Raise the drone pitch slightly when crowded
+        for (const d of audio.droneOscs) {
+            d.osc.frequency.linearRampToValueAtTime(d.baseFreq * (1 + pressure * 0.08), now + 0.2);
+        }
+    }
+}
+
+function getShapeFreq(entity) {
+    // More sides = higher pitch, musical intervals
+    // Line=A3(220), Tri=C4(262), Square=E4(330), Pent=G4(392), Hex=B4(494), Circle=D5(587)
+    const freqMap = { 0: 220, 1: 262, 2: 330, 3: 392, 4: 494, 5: 587 };
+    return freqMap[entity.rank] || 330;
+}
+
+function updateMovementAudio(isMoving) {
+    if (!audioCtx || !audio.moveGain) return;
+    const target = isMoving ? 0.03 : 0;
+    audio.moveGain.gain.linearRampToValueAtTime(target, audioCtx.currentTime + 0.1);
+}
+
+function updateStealthAudio(detectLevel) {
+    // detectLevel: 0 to 1, where 1 = about to be caught
+    if (!audioCtx || !audio.heartGain) return;
+    const now = audioCtx.currentTime;
+    // Heartbeat gets louder and faster as detection rises
+    if (detectLevel > 0.1) {
+        const rate = 1 + detectLevel * 3;    // 1-4 Hz
+        const vol = detectLevel * 0.08;
+        audio.heartOsc.frequency.linearRampToValueAtTime(40, now + 0.05);
+        // Pulse the gain to simulate heartbeat
+        const beatPhase = (game.time * rate) % 1;
+        const beatVol = beatPhase < 0.1 ? vol : (beatPhase < 0.15 ? vol * 0.5 : (beatPhase < 0.35 ? vol * 0.7 : 0));
+        audio.heartGain.gain.linearRampToValueAtTime(beatVol, now + 0.03);
+    } else {
+        audio.heartGain.gain.linearRampToValueAtTime(0, now + 0.2);
+    }
+
+    // Raise fog noise pitch when detected — tension
+    if (audio.fogFilter) {
+        audio.fogFilter.frequency.linearRampToValueAtTime(300 + detectLevel * 600, now + 0.1);
+    }
+    if (audio.fogGain) {
+        audio.fogGain.gain.linearRampToValueAtTime(0.025 + detectLevel * 0.04, now + 0.1);
+    }
+}
+
+// ============================================================
+// INPUT SYSTEM
+// ============================================================
+const keys = {};
+const justPressed = {};
+window.addEventListener('keydown', e => {
+    if (!keys[e.code]) justPressed[e.code] = true;
+    keys[e.code] = true;
+    initAudio();
+    e.preventDefault();
+});
+window.addEventListener('keyup', e => { keys[e.code] = false; });
+window.addEventListener('click', () => initAudio());
+function consumePress(code) { if (justPressed[code]) { justPressed[code] = false; return true; } return false; }
+function clearJustPressed() { for (const k in justPressed) justPressed[k] = false; }
+
+// ============================================================
+// ENTITY CREATION
+// ============================================================
+const SIDES_MAP = { triangle: 3, square: 4, pentagon: 5, hexagon: 6, circle: 24, line: 2, irregular: 5 };
+const RANK_MAP  = { line: 0, triangle: 1, square: 2, pentagon: 3, hexagon: 4, circle: 5 };
+const SIZE_MAP  = { triangle: 18, square: 16, pentagon: 20, hexagon: 22, circle: 26, line: 22, irregular: 18 };
+
+function createEntity(type, x, y, name, opts = {}) {
+    const sides = SIDES_MAP[type] || 4;
+    const rank = RANK_MAP[type] ?? 2;
+    const size = opts.size || SIZE_MAP[type] || 16;
+    const rot = opts.rotation ?? Math.random()*Math.PI*2;
+
+    let vertices;
+    if (type === 'line') {
+        const hlen = size/2;
+        vertices = [{ x: x-hlen, y }, { x: x+hlen, y }];
+    } else if (type === 'irregular') {
+        vertices = createIrregularPoly(x, y, sides, size);
+    } else {
+        vertices = createRegularPoly(x, y, sides, size, rot);
+    }
+
+    const requiredBins = type === 'circle' ? 10 : type === 'line' ? 3 : Math.max(3, Math.floor(sides * 0.7));
+
+    return {
+        type, name, x, y, rank, sides, size, rotation: rot,
+        vertices, requiredBins,
+        recognized: false, recognitionProgress: 0, observedAngles: new Set(),
+        greeted: false, greetResult: null,
+        patrol: opts.patrol || null, patrolT: 0,
+        _lastX: x, _lastY: y,
+        detectionRange: opts.detectionRange || 0,
+        dialog: opts.dialog || null,
+    };
+}
+
+// ============================================================
+// GAME STATE
+// ============================================================
+const game = {
+    state: 'title',     // title, narrative, gameplay, lineland, sphere, spaceland, ending
+    subState: 'free',   // free, observing, interacting, dialog
+    sceneIndex: 0,
+    player: { x: 0, y: 0, angle: 0, rank: 2, speed: CFG.PLAYER_SPEED, rotSpeed: CFG.PLAYER_ROT },
+    entities: [],
+    walls: [],
+    objectives: [],
+    fog: CFG.FOG_BASE,
+    time: 0, dt: 0,
+
+    // Narrative
+    narr: { lines: [], lineIdx: 0, charIdx: 0, speed: 35, done: false, waitForKey: false },
+
+    // Feedback
+    feedback: { text: '', timer: 0, success: false },
+
+    // Tutorial
+    tutorial: { msgs: [], idx: 0, timer: 0 },
+
+    // Interaction
+    interact: { target: null, selected: 0 },
+
+    // Transition
+    trans: { alpha: 0, target: 0, speed: 1.5, cb: null },
+
+    // Sphere
+    sphereData: { radius: 0, phase: 0, time: 0, visible: false, x: 200, y: 0, pulses: 0, dialog: 0, glitch: 0 },
+
+    // Spaceland
+    spaceData: { time: 0, phase: 0, entities: [], alpha: 0 },
+
+    // Lineland
+    lineData: { pos: 0, entities: [], dialog: 0, kingPos: 100, phase: 0, time: 0 },
+
+    // Ending
+    endData: { lines: [], lineIdx: 0, charIdx: 0, timer: 0, phase: 0 },
+
+    // Chapter 6 stealth
+    stealth: { detected: false, detectTimer: 0, caughtTimer: 0 },
+
+    // Stats
+    chaptersCompleted: 0,
+};
+
+// ============================================================
+// RAYCASTING
+// ============================================================
+function castAllRays(px, py, angle, entities, walls, fov, count) {
+    const brightness = new Float32Array(count);
+    const hitEntity = new Array(count).fill(null);
+
+    // Collect all edges
+    const edges = [];
+    for (const e of entities) {
+        const verts = e.vertices;
+        for (let i = 0; i < verts.length; i++) {
+            const j = (i + 1) % verts.length;
+            edges.push({ ax: verts[i].x, ay: verts[i].y, bx: verts[j].x, by: verts[j].y, entity: e });
+        }
+    }
+    for (const w of walls) {
+        edges.push({ ax: w.x1, ay: w.y1, bx: w.x2, by: w.y2, entity: null });
+    }
+
+    for (let i = 0; i < count; i++) {
+        const rayAngle = angle - fov/2 + (i/count)*fov;
+        const dx = Math.cos(rayAngle);
+        const dy = Math.sin(rayAngle);
+        let minDist = Infinity, hitE = null;
+
+        for (const edge of edges) {
+            const t = raySegIntersect(px, py, dx, dy, edge.ax, edge.ay, edge.bx, edge.by);
+            if (t > 0 && t < minDist) {
+                minDist = t;
+                hitE = edge.entity;
+            }
+        }
+
+        if (minDist < Infinity) {
+            brightness[i] = 1.0 / (1.0 + minDist * game.fog);
+            hitEntity[i] = hitE;
+        }
+    }
+    return { brightness, hitEntity };
+}
+
+// ============================================================
+// 1D FLATLAND VIEW RENDERER
+// ============================================================
+function renderFlatlandView(rays) {
+    const W = CFG.FLAT_W, H = CFG.FLAT_H;
+    flatCtx.fillStyle = '#000';
+    flatCtx.fillRect(0, 0, W, H);
+
+    // Create brightness strip
+    const stripData = stripCtx.createImageData(W, 1);
+    const sd = stripData.data;
+    for (let x = 0; x < W; x++) {
+        const b = rays.brightness[x];
+        if (b < 0.003) continue;
+        const intensity = Math.min(1, b * 1.3);
+        sd[x*4]   = Math.floor(255 * intensity);
+        sd[x*4+1] = Math.floor((140 + 80*intensity) * intensity);
+        sd[x*4+2] = Math.floor((30 + 40*intensity) * intensity);
+        sd[x*4+3] = 255;
+    }
+    stripCtx.putImageData(stripData, 0, 0);
+
+    // Faint horizon
+    flatCtx.strokeStyle = 'rgba(80,60,20,0.15)';
+    flatCtx.beginPath();
+    flatCtx.moveTo(0, H/2);
+    flatCtx.lineTo(W, H/2);
+    flatCtx.stroke();
+
+    // Glow layers (outer to inner)
+    flatCtx.save();
+    flatCtx.globalCompositeOperation = 'lighter';
+
+    flatCtx.filter = 'blur(50px)';
+    flatCtx.globalAlpha = 0.15;
+    flatCtx.drawImage(stripCanvas, 0, H/2-60, W, 120);
+
+    flatCtx.filter = 'blur(25px)';
+    flatCtx.globalAlpha = 0.35;
+    flatCtx.drawImage(stripCanvas, 0, H/2-25, W, 50);
+
+    flatCtx.filter = 'blur(10px)';
+    flatCtx.globalAlpha = 0.6;
+    flatCtx.drawImage(stripCanvas, 0, H/2-8, W, 16);
+
+    flatCtx.filter = 'blur(3px)';
+    flatCtx.globalAlpha = 1.0;
+    flatCtx.drawImage(stripCanvas, 0, H/2-2, W, 4);
+
+    flatCtx.filter = 'none';
+    flatCtx.globalAlpha = 1.0;
+    flatCtx.drawImage(stripCanvas, 0, H/2, W, 2);
+
+    flatCtx.restore();
+
+    // Subtle scanlines
+    flatCtx.fillStyle = 'rgba(0,0,0,0.06)';
+    for (let y = 0; y < H; y += 3) flatCtx.fillRect(0, y, W, 1);
+
+    // Camera shake
+    if (game.sphereData.glitch > 0) {
+        const g = game.sphereData.glitch;
+        const shakeX = (Math.random()-0.5) * g * 10;
+        const shakeY = (Math.random()-0.5) * g * 10;
+        const tmp = flatCtx.getImageData(0, 0, W, H);
+        flatCtx.fillStyle = '#000';
+        flatCtx.fillRect(0, 0, W, H);
+        flatCtx.putImageData(tmp, Math.floor(shakeX), Math.floor(shakeY));
+    }
+}
+
+// ============================================================
+// 2D MAP RENDERER
+// ============================================================
+function renderMap(cx, x, y, w, h) {
+    cx.save();
+    cx.beginPath(); cx.rect(x, y, w, h); cx.clip();
+    cx.fillStyle = '#030303';
+    cx.fillRect(x, y, w, h);
+
+    // Border
+    cx.strokeStyle = 'rgba(100,80,30,0.2)';
+    cx.strokeRect(x+1, y+1, w-2, h-2);
+
+    const scale = 1.4;
+    const centerX = x + w/2, centerY = y + h/2;
+    const px = game.player.x, py = game.player.y;
+
+    function w2s(wx, wy) {
+        return { x: centerX + (wx - px)*scale, y: centerY + (wy - py)*scale };
+    }
+
+    // Grid
+    cx.strokeStyle = 'rgba(80,60,20,0.04)';
+    cx.lineWidth = 0.5;
+    const gridSize = 50;
+    const startX = Math.floor((px - w/2/scale)/gridSize)*gridSize;
+    const startY = Math.floor((py - h/2/scale)/gridSize)*gridSize;
+    for (let gx = startX; gx < px + w/2/scale; gx += gridSize) {
+        const s = w2s(gx, 0);
+        cx.beginPath(); cx.moveTo(s.x, y); cx.lineTo(s.x, y+h); cx.stroke();
+    }
+    for (let gy = startY; gy < py + h/2/scale; gy += gridSize) {
+        const s = w2s(0, gy);
+        cx.beginPath(); cx.moveTo(x, s.y); cx.lineTo(x+w, s.y); cx.stroke();
+    }
+
+    // Walls
+    cx.strokeStyle = 'rgba(120,90,30,0.25)';
+    cx.lineWidth = 1.5;
+    for (const wall of game.walls) {
+        const p1 = w2s(wall.x1, wall.y1), p2 = w2s(wall.x2, wall.y2);
+        cx.beginPath(); cx.moveTo(p1.x, p1.y); cx.lineTo(p2.x, p2.y); cx.stroke();
+    }
+
+    // Entities
+    for (const e of game.entities) {
+        const d = dist(px, py, e.x, e.y);
+        const fogAlpha = Math.max(0, 1 - d * game.fog * 0.6);
+        if (fogAlpha < 0.02) continue;
+
+        if (e.recognized) {
+            // Draw actual shape
+            cx.beginPath();
+            const v0 = w2s(e.vertices[0].x, e.vertices[0].y);
+            cx.moveTo(v0.x, v0.y);
+            for (let i = 1; i < e.vertices.length; i++) {
+                const v = w2s(e.vertices[i].x, e.vertices[i].y);
+                cx.lineTo(v.x, v.y);
+            }
+            cx.closePath();
+            const col = e.greeted ? '100,200,100' : (e.type === 'irregular' ? '200,60,60' : '200,160,60');
+            cx.strokeStyle = `rgba(${col},${fogAlpha * 0.7})`;
+            cx.lineWidth = 1.5;
+            cx.stroke();
+            // Name
+            if (d < 150) {
+                const pos = w2s(e.x, e.y);
+                cx.font = '9px Georgia';
+                cx.fillStyle = `rgba(200,160,60,${fogAlpha*0.5})`;
+                cx.textAlign = 'center';
+                cx.fillText(e.name, pos.x, pos.y - e.size*scale - 5);
+            }
+        } else {
+            // Dot
+            const pos = w2s(e.x, e.y);
+            cx.beginPath();
+            cx.arc(pos.x, pos.y, 3, 0, Math.PI*2);
+            cx.fillStyle = `rgba(180,140,50,${fogAlpha*0.4})`;
+            cx.fill();
+        }
+    }
+
+    // Fog of war
+    const fogR = (0.8/game.fog) * scale;
+    const fogGrad = cx.createRadialGradient(centerX, centerY, fogR*0.6, centerX, centerY, fogR);
+    fogGrad.addColorStop(0, 'rgba(3,3,3,0)');
+    fogGrad.addColorStop(1, 'rgba(3,3,3,1)');
+    cx.fillStyle = fogGrad;
+    cx.fillRect(x, y, w, h);
+
+    // Player
+    cx.save();
+    cx.translate(centerX, centerY);
+    cx.rotate(game.player.angle);
+    cx.fillStyle = CFG.COLORS.amber;
+    cx.fillRect(-5, -5, 10, 10);
+    cx.strokeStyle = CFG.COLORS.amberBright;
+    cx.lineWidth = 1.5;
+    cx.beginPath(); cx.moveTo(6, 0); cx.lineTo(14, 0); cx.stroke();
+    // FOV cone
+    cx.strokeStyle = 'rgba(200,160,60,0.08)';
+    cx.beginPath();
+    cx.moveTo(0, 0);
+    cx.arc(0, 0, 60, -CFG.FOV/2, CFG.FOV/2);
+    cx.closePath();
+    cx.stroke();
+    cx.restore();
+
+    cx.restore();
+}
+
+// ============================================================
+// SPACELAND RENDERER
+// ============================================================
+function renderSpaceland(cx, w, h) {
+    const t = game.spaceData.time;
+    const alpha = game.spaceData.alpha;
+
+    cx.fillStyle = CFG.COLORS.spacelandBg;
+    cx.fillRect(0, 0, w, h);
+
+    // Stars
+    cx.fillStyle = 'rgba(255,255,255,0.3)';
+    for (let i = 0; i < 80; i++) {
+        const sx = ((i * 137.5 + t*3) % w);
+        const sy = ((i * 97.3 + i*i*0.7) % h);
+        cx.fillRect(sx, sy, 1, 1);
+    }
+
+    const scale = 2.5;
+    const centerX = w/2, centerY = h/2;
+    const px = game.player.x, py = game.player.y;
+    function w2s(wx, wy) {
+        return { x: centerX + (wx-px)*scale, y: centerY + (wy-py)*scale };
+    }
+
+    // Walls with color
+    cx.strokeStyle = `rgba(200,200,255,${alpha*0.4})`;
+    cx.lineWidth = 2;
+    for (const wall of game.walls) {
+        const p1 = w2s(wall.x1, wall.y1), p2 = w2s(wall.x2, wall.y2);
+        cx.beginPath(); cx.moveTo(p1.x, p1.y); cx.lineTo(p2.x, p2.y); cx.stroke();
+    }
+
+    // Entities with full color and shape
+    for (const e of game.entities) {
+        const col = CFG.SHAPE_COLORS[e.rank] || '#fff';
+        cx.beginPath();
+        const v0 = w2s(e.vertices[0].x, e.vertices[0].y);
+        cx.moveTo(v0.x, v0.y);
+        for (let i = 1; i < e.vertices.length; i++) {
+            const v = w2s(e.vertices[i].x, e.vertices[i].y);
+            cx.lineTo(v.x, v.y);
+        }
+        cx.closePath();
+        cx.fillStyle = col + '40';
+        cx.fill();
+        cx.strokeStyle = col;
+        cx.lineWidth = 2;
+        cx.stroke();
+
+        // Label
+        const pos = w2s(e.x, e.y);
+        cx.font = '12px Georgia';
+        cx.fillStyle = `rgba(255,255,255,${alpha*0.8})`;
+        cx.textAlign = 'center';
+        cx.fillText(e.name, pos.x, pos.y - e.size*scale - 8);
+        cx.font = '10px Georgia';
+        cx.fillStyle = col;
+        cx.fillText(CFG.RANK_NAMES[e.rank], pos.x, pos.y + e.size*scale + 14);
+
+        // Interior lines — you can SEE INSIDE
+        if (e.sides >= 3 && e.sides <= 12) {
+            cx.strokeStyle = col + '30';
+            cx.lineWidth = 0.5;
+            for (let i = 0; i < e.vertices.length; i++) {
+                const vi = w2s(e.vertices[i].x, e.vertices[i].y);
+                cx.beginPath(); cx.moveTo(pos.x, pos.y); cx.lineTo(vi.x, vi.y); cx.stroke();
+            }
+        }
+    }
+
+    // Player from above
+    cx.save();
+    cx.translate(centerX, centerY);
+    cx.fillStyle = '#3399ff';
+    cx.strokeStyle = '#66ccff';
+    cx.lineWidth = 2;
+    const ps = 12;
+    cx.fillRect(-ps/2, -ps/2, ps, ps);
+    cx.strokeRect(-ps/2, -ps/2, ps, ps);
+    cx.restore();
+
+    // "You can see everything" text
+    if (t < 5) {
+        cx.font = '24px Georgia';
+        cx.fillStyle = `rgba(255,255,255,${Math.min(1, t) * (1 - Math.max(0, (t-3)/2))})`;
+        cx.textAlign = 'center';
+        cx.fillText('You can see.', w/2, 60);
+    }
+    if (t > 3 && t < 10) {
+        cx.font = '16px Georgia';
+        cx.fillStyle = `rgba(200,200,255,${Math.min(1, (t-3)/2) * (1 - Math.max(0, (t-8)/2))})`;
+        cx.textAlign = 'center';
+        cx.fillText('You can see inside everything.', w/2, 90);
+    }
+}
+
+// ============================================================
+// LINELAND RENDERER
+// ============================================================
+function renderLineland(cx, w, h) {
+    cx.fillStyle = '#000';
+    cx.fillRect(0, 0, w, h);
+
+    const centerY = h / 2;
+    const ld = game.lineData;
+
+    // The single line
+    cx.strokeStyle = 'rgba(80,60,20,0.2)';
+    cx.lineWidth = 1;
+    cx.beginPath(); cx.moveTo(0, centerY); cx.lineTo(w, centerY); cx.stroke();
+
+    // Player as a bright point
+    const playerScreenX = w / 2;
+    const playerGlow = 20;
+    const grad = cx.createRadialGradient(playerScreenX, centerY, 0, playerScreenX, centerY, playerGlow);
+    grad.addColorStop(0, 'rgba(255,200,80,1)');
+    grad.addColorStop(0.3, 'rgba(255,160,40,0.6)');
+    grad.addColorStop(1, 'rgba(255,120,20,0)');
+    cx.fillStyle = grad;
+    cx.fillRect(playerScreenX - playerGlow, centerY - playerGlow, playerGlow*2, playerGlow*2);
+
+    // King of Lineland
+    const kingDist = ld.kingPos - ld.pos;
+    const kingScreenX = playerScreenX + kingDist * 3;
+    if (kingScreenX > 0 && kingScreenX < w) {
+        const brightness = Math.max(0, 1 - Math.abs(kingDist) * 0.008);
+        const kGlow = brightness * 30;
+        const kg = cx.createRadialGradient(kingScreenX, centerY, 0, kingScreenX, centerY, kGlow);
+        kg.addColorStop(0, `rgba(255,80,80,${brightness})`);
+        kg.addColorStop(0.4, `rgba(255,40,40,${brightness*0.5})`);
+        kg.addColorStop(1, 'rgba(255,20,20,0)');
+        cx.fillStyle = kg;
+        cx.fillRect(kingScreenX - kGlow, centerY - kGlow, kGlow*2, kGlow*2);
+
+        if (brightness > 0.3) {
+            cx.font = '10px Georgia';
+            cx.fillStyle = `rgba(255,100,100,${brightness*0.6})`;
+            cx.textAlign = 'center';
+            cx.fillText('King', kingScreenX, centerY - kGlow - 5);
+        }
+    }
+
+    // Other lineland entities
+    for (const le of ld.entities) {
+        const d = le.pos - ld.pos;
+        const sx = playerScreenX + d * 3;
+        if (sx < -20 || sx > w+20) continue;
+        const b = Math.max(0, 1 - Math.abs(d) * 0.01);
+        const glow = b * 15;
+        const g = cx.createRadialGradient(sx, centerY, 0, sx, centerY, glow);
+        g.addColorStop(0, `rgba(200,200,80,${b})`);
+        g.addColorStop(1, 'rgba(100,100,40,0)');
+        cx.fillStyle = g;
+        cx.fillRect(sx-glow, centerY-glow, glow*2, glow*2);
+    }
+
+    // Constraint label
+    cx.font = '11px Georgia';
+    cx.fillStyle = 'rgba(160,120,40,0.4)';
+    cx.textAlign = 'center';
+    cx.fillText('← A/D to move →', w/2, centerY + 50);
+}
+
+// ============================================================
+// UI RENDERER
+// ============================================================
+function renderUI(cx, w, h) {
+    // Recognition meter
+    if (game.subState === 'observing' && game.interact.target) {
+        const e = game.interact.target;
+        const progress = e.recognitionProgress;
+        const barW = 200, barH = 12;
+        const bx = w/2 - barW/2, by = 20;
+        cx.fillStyle = 'rgba(0,0,0,0.6)';
+        cx.fillRect(bx-5, by-5, barW+10, barH+25);
+        cx.strokeStyle = 'rgba(160,120,40,0.5)';
+        cx.strokeRect(bx, by, barW, barH);
+        cx.fillStyle = CFG.COLORS.amber;
+        cx.fillRect(bx+1, by+1, (barW-2)*progress, barH-2);
+        cx.font = '11px Georgia';
+        cx.fillStyle = CFG.COLORS.amberDim;
+        cx.textAlign = 'center';
+        cx.fillText('Observing...', w/2, by + barH + 14);
+    }
+
+    // Interaction menu
+    if (game.subState === 'interacting' && game.interact.target) {
+        const e = game.interact.target;
+        const menuW = 280, menuH = 160;
+        const mx = w/2 - menuW/2, my = h*0.3;
+        cx.fillStyle = 'rgba(0,0,0,0.85)';
+        cx.fillRect(mx, my, menuW, menuH);
+        cx.strokeStyle = CFG.COLORS.amberDim;
+        cx.strokeRect(mx, my, menuW, menuH);
+
+        cx.font = '14px Georgia';
+        cx.fillStyle = CFG.COLORS.amberBright;
+        cx.textAlign = 'center';
+        cx.fillText(e.name + ' — ' + CFG.RANK_NAMES[e.rank], w/2, my + 25);
+
+        const options = ['Bow (to superior)', 'Hail (to equal)', 'Command (to inferior)', 'Evade (danger)'];
+        for (let i = 0; i < 4; i++) {
+            const oy = my + 50 + i*25;
+            const selected = i === game.interact.selected;
+            cx.font = selected ? 'bold 13px Georgia' : '13px Georgia';
+            cx.fillStyle = selected ? CFG.COLORS.amberBright : CFG.COLORS.amberDim;
+            cx.textAlign = 'left';
+            cx.fillText((i+1) + '. ' + options[i], mx + 20, oy);
+            if (selected) {
+                cx.fillText('►', mx + 8, oy);
+            }
+        }
+    }
+
+    // Feedback message — rendered as a banner at the divider between views
+    if (game.feedback.timer > 0) {
+        const alpha = Math.min(1, game.feedback.timer);
+        const fadeIn = Math.min(1, (game.feedback.maxTimer - game.feedback.timer + 0.001) * 4);
+        const slideY = (1 - fadeIn) * -15;
+        const bannerY = Math.floor(h * 0.52) + slideY;
+        const bannerH = 36;
+        const isSuccess = game.feedback.success;
+
+        // Background bar
+        const bgAlpha = alpha * 0.85;
+        cx.fillStyle = isSuccess
+            ? `rgba(15,40,15,${bgAlpha})`
+            : `rgba(50,10,10,${bgAlpha})`;
+        cx.fillRect(0, bannerY - bannerH/2, w, bannerH);
+
+        // Accent line top/bottom
+        cx.fillStyle = isSuccess
+            ? `rgba(80,200,80,${alpha * 0.4})`
+            : `rgba(220,60,60,${alpha * 0.4})`;
+        cx.fillRect(0, bannerY - bannerH/2, w, 1);
+        cx.fillRect(0, bannerY + bannerH/2 - 1, w, 1);
+
+        // Text
+        cx.font = '15px Georgia';
+        cx.fillStyle = isSuccess
+            ? `rgba(140,230,140,${alpha})`
+            : `rgba(255,120,120,${alpha})`;
+        cx.textAlign = 'center';
+        cx.fillText(game.feedback.text, w/2, bannerY + 5);
+    }
+
+    // Tutorial messages
+    if (game.tutorial.msgs.length > game.tutorial.idx) {
+        const msg = game.tutorial.msgs[game.tutorial.idx];
+        const tw = Math.min(500, w - 40);
+        const tx = w/2, ty = h - 60;
+        cx.fillStyle = 'rgba(0,0,0,0.7)';
+        cx.fillRect(w/2-tw/2-10, ty-20, tw+20, 50);
+        cx.font = '13px Georgia';
+        cx.fillStyle = CFG.COLORS.amber;
+        cx.textAlign = 'center';
+        wrapText(cx, msg, tx, ty, tw, 18);
+    }
+
+    // Objectives
+    if (game.objectives.length > 0 && game.subState === 'free') {
+        const done = game.objectives.filter(o => o.done).length;
+        const total = game.objectives.length;
+        cx.font = '11px Georgia';
+        cx.fillStyle = 'rgba(160,120,40,0.5)';
+        cx.textAlign = 'right';
+        cx.fillText(`${done}/${total} greeted`, w - 15, 20);
+    }
+
+    // Controls hint
+    if (game.state === 'gameplay' && game.subState === 'free') {
+        cx.font = '10px Georgia';
+        cx.fillStyle = 'rgba(120,90,30,0.3)';
+        cx.textAlign = 'left';
+        cx.fillText('WASD: move  |  SPACE: interact  |  Near shape: observe', 15, h - 10);
+    }
+}
+
+// ============================================================
+// NARRATIVE RENDERER
+// ============================================================
+function renderNarrative(cx, w, h) {
+    cx.fillStyle = '#000';
+    cx.fillRect(0, 0, w, h);
+
+    const n = game.narr;
+    if (n.lineIdx >= n.lines.length) return;
+
+    const text = n.lines[n.lineIdx];
+    const revealed = text.substring(0, Math.floor(n.charIdx));
+
+    cx.font = '18px Georgia';
+    cx.fillStyle = CFG.COLORS.amber;
+    cx.textAlign = 'center';
+    const maxW = Math.min(560, w - 80);
+    wrapText(cx, revealed, w/2, h/2 - 30, maxW, 30);
+
+    // Blinking cursor
+    if (!n.waitForKey && Math.floor(game.time*3) % 2 === 0) {
+        const metrics = cx.measureText(revealed);
+        // Just show cursor at bottom
+    }
+
+    // Continue prompt
+    if (n.waitForKey) {
+        cx.font = '12px Georgia';
+        cx.fillStyle = `rgba(160,120,40,${0.3 + 0.3*Math.sin(game.time*3)})`;
+        cx.fillText('Press SPACE to continue', w/2, h - 60);
+    }
+}
+
+// ============================================================
+// TITLE SCREEN
+// ============================================================
+function renderTitle(cx, w, h) {
+    cx.fillStyle = '#000';
+    cx.fillRect(0, 0, w, h);
+
+    const pulse = 0.7 + 0.3*Math.sin(game.time*1.5);
+
+    // Title
+    cx.font = 'bold 48px Georgia';
+    cx.fillStyle = `rgba(212,160,80,${pulse})`;
+    cx.textAlign = 'center';
+    cx.fillText('FLATLAND', w/2, h/2 - 40);
+
+    // Subtitle
+    cx.font = '18px Georgia';
+    cx.fillStyle = `rgba(160,120,40,${pulse*0.7})`;
+    cx.fillText('The Fog of Sides', w/2, h/2 + 5);
+
+    // Decorative line
+    const lineW = 200;
+    cx.strokeStyle = `rgba(160,120,40,${pulse*0.3})`;
+    cx.lineWidth = 1;
+    cx.beginPath();
+    cx.moveTo(w/2 - lineW/2, h/2 - 10);
+    cx.lineTo(w/2 + lineW/2, h/2 - 10);
+    cx.stroke();
+
+    // Prompt
+    if (game.time > 1.5) {
+        cx.font = '14px Georgia';
+        cx.fillStyle = `rgba(160,120,40,${0.3 + 0.3*Math.sin(game.time*2.5)})`;
+        cx.fillText('Press SPACE to begin', w/2, h/2 + 60);
+    }
+
+    // Credit
+    cx.font = '11px Georgia';
+    cx.fillStyle = 'rgba(100,80,40,0.3)';
+    cx.fillText('Based on "Flatland" by Edwin A. Abbott, 1884', w/2, h - 30);
+}
+
+// ============================================================
+// ENDING RENDERER
+// ============================================================
+function renderEnding(cx, w, h) {
+    cx.fillStyle = '#000';
+    cx.fillRect(0, 0, w, h);
+
+    const ed = game.endData;
+    if (ed.phase === 0) {
+        // Text sequence
+        if (ed.lineIdx < ed.lines.length) {
+            const text = ed.lines[ed.lineIdx];
+            const revealed = text.substring(0, Math.floor(ed.charIdx));
+            cx.font = '18px Georgia';
+            cx.fillStyle = CFG.COLORS.amber;
+            cx.textAlign = 'center';
+            wrapText(cx, revealed, w/2, h/2 - 20, 500, 30);
+        }
+    } else if (ed.phase === 1) {
+        // Brief flash of Spaceland
+        const flashAlpha = Math.max(0, 1 - ed.timer * 0.3);
+        if (flashAlpha > 0) {
+            game.spaceData.alpha = flashAlpha;
+            renderSpaceland(cx, w, h);
+            cx.fillStyle = `rgba(0,0,0,${1 - flashAlpha})`;
+            cx.fillRect(0, 0, w, h);
+        }
+    } else if (ed.phase === 2) {
+        // "I saw it."
+        const alpha = Math.min(1, ed.timer * 0.5);
+        cx.font = 'italic 24px Georgia';
+        cx.fillStyle = `rgba(212,160,80,${alpha})`;
+        cx.textAlign = 'center';
+        cx.fillText('I saw it.', w/2, h/2);
+    }
+}
+
+// ============================================================
+// SCENE DEFINITIONS
+// ============================================================
+const SCENES = [
+    // 0: Title
+    { type: 'title' },
+
+    // 1: Chapter 1 intro
+    { type: 'narrative', lines: [
+        'I am A. Square.',
+        'A humble professional of modest regularity. Four sides of equal measure, four right angles — the mark of respectability.',
+        'The fog hangs thick this morning, as it always does. Through it, the world reveals itself as it always has: a line of light, shapes rising and falling in brightness as they near and recede.',
+        'Today is a day like any other. There are neighbors to greet, courtesies to observe. The hierarchy must be maintained.',
+        'Chapter I — A Morning in Flatland'
+    ]},
+
+    // 2: Chapter 1 gameplay
+    { type: 'gameplay', setup: setupChapter1, check: checkChapter1 },
+
+    // 3: Chapter 2 intro
+    { type: 'narrative', lines: [
+        'An Irregular has been reported in the eastern district.',
+        'A shape of deviant geometry — sides of unequal measure, angles askew. In Flatland, irregularity is criminality. A physical deformity is proof of moral corruption.',
+        'It falls to the regular citizens to identify such threats. I must find the Irregular before harm is done.',
+        'But how does one distinguish a criminal from a citizen when all you can see is a line?',
+        'Chapter II — The Irregular'
+    ]},
+
+    // 4: Chapter 2 gameplay
+    { type: 'gameplay', setup: setupChapter2, check: checkChapter2 },
+
+    // 5: Chapter 3 intro
+    { type: 'narrative', lines: [
+        'I dream.',
+        'The world narrows. The fog closes in until there is nothing — no width, no breadth, only length.',
+        'I am a point on a line. The universe is a line. There has never been anything but this line.',
+        'Chapter III — The Dream of Lineland'
+    ]},
+
+    // 6: Chapter 3 — Lineland
+    { type: 'lineland' },
+
+    // 7: Chapter 3 outro
+    { type: 'narrative', lines: [
+        'I wake, relieved to find my four sides intact, my two dimensions restored.',
+        'How pitiable, the King of Lineland. Unable to conceive of width. Trapped in a single line, believing it to be all of reality.',
+        'And yet... something nags at me. A whisper I cannot quite hear. What if my own perception is equally limited?',
+        'No. Impossible. Two dimensions are all there are. All there could ever be.'
+    ]},
+
+    // 8: Chapter 4 intro
+    { type: 'narrative', lines: [
+        'I wake to something impossible.',
+        'A shape appears in the fog. A perfect circle — smooth, luminous, symmetrical. That alone would mark it as a Priest, the highest of the high.',
+        'But then it does what no shape in Flatland should do.',
+        'It grows.',
+        'Chapter IV — The Circle That Grows'
+    ]},
+
+    // 9: Chapter 4 — Sphere encounter
+    { type: 'sphere' },
+
+    // 10: Spaceland
+    { type: 'spaceland' },
+
+    // 11: Spaceland outro
+    { type: 'narrative', lines: [
+        'The color drains. The line returns.',
+        'I am back in Flatland. The walls close around me like a coffin. But I have seen what cannot be unseen.',
+        'A third dimension. A direction perpendicular to all directions I have ever known. And from there — everything in Flatland lies exposed. Every interior, every secret, every hidden corner, visible at once.',
+        'I must tell them. They must know.',
+        'Chapter VI — Return and Silence'
+    ]},
+
+    // 12: Chapter 6 gameplay
+    { type: 'gameplay', setup: setupChapter6, check: checkChapter6 },
+
+    // 13: Ending
+    { type: 'ending' },
+];
+
+// ============================================================
+// CHAPTER SETUPS
+// ============================================================
+function setupChapter1() {
+    game.entities = [
+        createEntity('hexagon', 120, -80, 'Lord Hexton'),
+        createEntity('square', -100, 130, 'B. Square'),
+        createEntity('triangle', 150, 120, 'Pvt. Isosceles'),
+        createEntity('pentagon', -130, -110, 'Inspector Pent'),
+    ];
+    game.walls = [
+        { x1: -300, y1: -300, x2: 300, y2: -300 },
+        { x1: 300, y1: -300, x2: 300, y2: 300 },
+        { x1: 300, y1: 300, x2: -300, y2: 300 },
+        { x1: -300, y1: 300, x2: -300, y2: -300 },
+        // Some interior walls for structure
+        { x1: -50, y1: -200, x2: -50, y2: -100 },
+        { x1: 80, y1: 200, x2: 200, y2: 200 },
+    ];
+    game.player.x = 0; game.player.y = 0; game.player.angle = 0;
+    game.fog = 0.006;
+    game.objectives = game.entities.map((_, i) => ({ type: 'greet', idx: i, done: false }));
+    game.tutorial = {
+        msgs: [
+            'WASD or Arrow Keys to move and rotate. Approach the shapes in the fog.',
+            'Move around a shape to observe it. Your recognition builds as you see it from different angles.',
+            'Once recognized, press SPACE near a shape. Choose the correct greeting for their rank.',
+            'You are a Square. Bow to superiors (Pentagon+), Hail equals (Square), Command inferiors (Triangle, Line).',
+        ],
+        idx: 0, timer: 0
+    };
+}
+
+function checkChapter1() {
+    return game.objectives.every(o => o.done);
+}
+
+function setupChapter2() {
+    // Place shapes with one irregular
+    const irregIdx = Math.floor(Math.random() * 8);
+    game.entities = [];
+    const positions = [
+        [100, -120], [-150, 50], [180, 80], [-80, -180],
+        [50, 180], [-200, -80], [200, -50], [-100, 150]
+    ];
+    const types = ['triangle', 'square', 'pentagon', 'hexagon', 'triangle', 'pentagon', 'hexagon', 'square'];
+    const names = ['Soldier A', 'C. Square', 'Dr. Pentagon', 'Baron Hex', 'Soldier B', 'Prof. Pent', 'Duke Hex', 'D. Square'];
+
+    for (let i = 0; i < 8; i++) {
+        if (i === irregIdx) {
+            game.entities.push(createEntity('irregular', positions[i][0], positions[i][1], 'Unknown Shape'));
+        } else {
+            game.entities.push(createEntity(types[i], positions[i][0], positions[i][1], names[i]));
+        }
+    }
+
+    game.walls = [
+        { x1: -350, y1: -350, x2: 350, y2: -350 },
+        { x1: 350, y1: -350, x2: 350, y2: 350 },
+        { x1: 350, y1: 350, x2: -350, y2: 350 },
+        { x1: -350, y1: 350, x2: -350, y2: -350 },
+        // Buildings
+        { x1: -30, y1: -100, x2: 30, y2: -100 },
+        { x1: 30, y1: -100, x2: 30, y2: -60 },
+        { x1: -120, y1: 100, x2: -120, y2: 150 },
+        { x1: 120, y1: -200, x2: 180, y2: -200 },
+    ];
+    game.player.x = 0; game.player.y = 0; game.player.angle = 0;
+    game.fog = 0.005;
+    game.objectives = [{ type: 'find_irregular', done: false }];
+    game.tutorial = {
+        msgs: [
+            'An Irregular hides among the citizens. Observe each shape carefully.',
+            'An Irregular\'s brightness pattern will feel wrong — uneven transitions, asymmetric glow.',
+            'Once you find and recognize it, choose EVADE to report it safely.'
+        ],
+        idx: 0, timer: 0
+    };
+}
+
+function checkChapter2() {
+    return game.objectives[0].done;
+}
+
+function setupChapter6() {
+    // Stealth chapter - avoid Circle priests
+    game.entities = [
+        createEntity('circle', 150, 0, 'Priest Alpha', {
+            patrol: { x1: 150, y1: -150, x2: 150, y2: 150, speed: 0.3 },
+            detectionRange: 100
+        }),
+        createEntity('circle', -100, -100, 'Priest Beta', {
+            patrol: { x1: -200, y1: -100, x2: 100, y2: -100, speed: 0.25 },
+            detectionRange: 100
+        }),
+        createEntity('circle', 0, 200, 'Priest Gamma', {
+            patrol: { x1: -150, y1: 200, x2: 150, y2: 200, speed: 0.35 },
+            detectionRange: 100
+        }),
+        createEntity('triangle', -200, 150, 'Fellow Citizen'),
+        createEntity('square', 200, -200, 'E. Square'),
+    ];
+
+    game.walls = [
+        { x1: -400, y1: -400, x2: 400, y2: -400 },
+        { x1: 400, y1: -400, x2: 400, y2: 400 },
+        { x1: 400, y1: 400, x2: -400, y2: 400 },
+        { x1: -400, y1: 400, x2: -400, y2: -400 },
+        // Cover
+        { x1: -50, y1: -50, x2: 50, y2: -50 },
+        { x1: 50, y1: -50, x2: 50, y2: 50 },
+        { x1: -150, y1: 50, x2: -100, y2: 50 },
+        { x1: -100, y1: 50, x2: -100, y2: 100 },
+        { x1: 100, y1: -150, x2: 100, y2: -100 },
+    ];
+
+    game.player.x = -300; game.player.y = -300; game.player.angle = Math.PI/4;
+    game.fog = 0.005;
+    game.stealth = { detected: false, detectTimer: 0, caughtTimer: 0 };
+    game.objectives = [{ type: 'survive', timer: 0, target: 25, done: false }];
+    game.tutorial = {
+        msgs: [
+            'The Circle-priests are hunting heretics. Avoid their gaze.',
+            'If they see you, the game is over. Use walls for cover.',
+            'Try to survive... but some fates cannot be avoided.'
+        ],
+        idx: 0, timer: 0
+    };
+}
+
+function checkChapter6() {
+    return game.stealth.detected || game.objectives[0].done;
+}
+
+function showFeedback(text, success, duration = 2.5) {
+    game.feedback = { text, timer: duration, maxTimer: duration, success };
+}
+
+// ============================================================
+// RECOGNITION SYSTEM
+// ============================================================
+function updateRecognition() {
+    if (game.state !== 'gameplay' || game.subState === 'interacting') return;
+
+    let closest = null, closestDist = CFG.RECOG_RANGE;
+
+    for (const e of game.entities) {
+        if (e.greeted) continue;
+        const d = dist(game.player.x, game.player.y, e.x, e.y);
+        if (d < closestDist) { closestDist = d; closest = e; }
+    }
+
+    if (closest && !closest.recognized) {
+        game.subState = 'observing';
+        game.interact.target = closest;
+
+        // Calculate viewing angle bin
+        const dx = game.player.x - closest.x;
+        const dy = game.player.y - closest.y;
+        const viewAngle = Math.atan2(dy, dx);
+        const bin = Math.floor(((viewAngle + Math.PI) / (Math.PI*2)) * CFG.RECOG_BINS) % CFG.RECOG_BINS;
+        const prevSize = closest.observedAngles.size;
+        closest.observedAngles.add(bin);
+        if (closest.observedAngles.size > prevSize) playObserveTick();
+        closest.recognitionProgress = Math.min(1, closest.observedAngles.size / closest.requiredBins);
+
+        if (closest.recognitionProgress >= 1 && !closest.recognized) {
+            closest.recognized = true;
+            playRecognize();
+            showFeedback(closest.name + ' — ' + (closest.type === 'irregular' ? 'IRREGULAR!' : CFG.RANK_NAMES[closest.rank]), true, 2);
+            game.subState = 'free';
+        }
+    } else if (!closest || closest.recognized) {
+        if (game.subState === 'observing') game.subState = 'free';
+    }
+}
+
+// ============================================================
+// INTERACTION SYSTEM
+// ============================================================
+function tryInteract() {
+    if (game.subState === 'interacting') {
+        // Select action
+        const actions = ['bow', 'hail', 'command', 'evade'];
+        const action = actions[game.interact.selected];
+        const e = game.interact.target;
+        if (!e) { game.subState = 'free'; return; }
+
+        const correctAction = getCorrectAction(game.player.rank, e);
+
+        if (action === correctAction) {
+            e.greeted = true;
+            e.greetResult = 'correct';
+            playSuccess();
+            showFeedback(getSuccessText(action, e), true, 3);
+            // Check objectives
+            for (const obj of game.objectives) {
+                if (obj.type === 'greet' && game.entities[obj.idx] === e) obj.done = true;
+                if (obj.type === 'find_irregular' && e.type === 'irregular' && action === 'evade') obj.done = true;
+            }
+        } else {
+            e.greetResult = 'wrong';
+            playFail();
+            showFeedback(getFailText(action, e), false, 3.5);
+            // Still mark as greeted (with wrong result) so player can proceed
+            e.greeted = true;
+            for (const obj of game.objectives) {
+                if (obj.type === 'greet' && game.entities[obj.idx] === e) obj.done = true;
+            }
+        }
+        game.subState = 'free';
+        return;
+    }
+
+    // Try to start interaction
+    let closest = null, closestDist = CFG.INTERACT_RANGE;
+    for (const e of game.entities) {
+        if (!e.recognized || e.greeted) continue;
+        const d = dist(game.player.x, game.player.y, e.x, e.y);
+        if (d < closestDist) { closestDist = d; closest = e; }
+    }
+
+    if (closest) {
+        game.subState = 'interacting';
+        game.interact.target = closest;
+        game.interact.selected = 0;
+    }
+}
+
+function getCorrectAction(playerRank, entity) {
+    if (entity.type === 'irregular') return 'evade';
+    if (entity.rank > playerRank) return 'bow';
+    if (entity.rank === playerRank) return 'hail';
+    return 'command';
+}
+
+function getSuccessText(action, e) {
+    switch (action) {
+        case 'bow': return `You bow respectfully to ${e.name}. Proper deference.`;
+        case 'hail': return `You greet ${e.name} as an equal. A cordial exchange.`;
+        case 'command': return `You address ${e.name} with authority. As is your right.`;
+        case 'evade': return `You carefully back away. The Irregular has been noted.`;
+    }
+    return 'Done.';
+}
+
+function getFailText(action, e) {
+    if (action === 'bow' && e.rank <= game.player.rank) return `Bowing to a ${CFG.RANK_NAMES[e.rank]}? How undignified. A Square does not grovel before inferiors.`;
+    if (action === 'command' && e.rank >= game.player.rank) return `Commanding a ${CFG.RANK_NAMES[e.rank]}! The audacity. You are fortunate they show restraint.`;
+    if (action === 'hail' && e.rank !== game.player.rank) return `Greeting a ${CFG.RANK_NAMES[e.rank]} as an equal? The hierarchy exists for a reason.`;
+    if (action === 'evade') return `Evading a law-abiding citizen? Cowardice is beneath a Square.`;
+    return 'A social misstep. The hierarchy is displeased.';
+}
+
+// ============================================================
+// MOVEMENT & COLLISION
+// ============================================================
+function updateMovement(dt) {
+    const p = game.player;
+    let speed = 0, rotDir = 0;
+
+    if (keys['KeyW'] || keys['ArrowUp']) speed = p.speed;
+    if (keys['KeyS'] || keys['ArrowDown']) speed = -p.speed * 0.6;
+    if (keys['KeyA'] || keys['ArrowLeft']) rotDir = -1;
+    if (keys['KeyD'] || keys['ArrowRight']) rotDir = 1;
+
+    // Rotation
+    p.angle += rotDir * p.rotSpeed * dt;
+
+    // Audio feedback for movement
+    updateMovementAudio(speed !== 0);
+
+    // Movement with collision
+    if (speed !== 0) {
+        const nx = p.x + Math.cos(p.angle) * speed * dt;
+        const ny = p.y + Math.sin(p.angle) * speed * dt;
+
+        // Check collision
+        let blocked = false;
+        for (const w of game.walls) {
+            if (pointSegDist(nx, ny, w.x1, w.y1, w.x2, w.y2) < CFG.PLAYER_RADIUS) { blocked = true; break; }
+        }
+        if (!blocked) {
+            for (const e of game.entities) {
+                if (dist(nx, ny, e.x, e.y) < e.size * 0.4 + CFG.PLAYER_RADIUS) { blocked = true; break; }
+            }
+        }
+
+        // Try slide along walls
+        if (blocked) {
+            let bx = false, by = false;
+            const testX = p.x + Math.cos(p.angle) * speed * dt;
+            const testY = p.y;
+            for (const w of game.walls) { if (pointSegDist(testX, testY, w.x1, w.y1, w.x2, w.y2) < CFG.PLAYER_RADIUS) { bx = true; break; } }
+            if (!bx) for (const e of game.entities) { if (dist(testX, testY, e.x, e.y) < e.size*0.4+CFG.PLAYER_RADIUS) { bx = true; break; } }
+
+            const testX2 = p.x;
+            const testY2 = p.y + Math.sin(p.angle) * speed * dt;
+            for (const w of game.walls) { if (pointSegDist(testX2, testY2, w.x1, w.y1, w.x2, w.y2) < CFG.PLAYER_RADIUS) { by = true; break; } }
+            if (!by) for (const e of game.entities) { if (dist(testX2, testY2, e.x, e.y) < e.size*0.4+CFG.PLAYER_RADIUS) { by = true; break; } }
+
+            if (!bx) p.x = testX;
+            if (!by) p.y = testY2;
+        } else {
+            p.x = nx; p.y = ny;
+        }
+    }
+}
+
+// ============================================================
+// ENTITY AI UPDATE
+// ============================================================
+function updateEntities(dt) {
+    for (const e of game.entities) {
+        if (e.patrol) {
+            e.patrolT += e.patrol.speed * dt;
+            if (e.patrolT > 2) e.patrolT -= 2;
+            const t = e.patrolT < 1 ? e.patrolT : 2 - e.patrolT;
+            e.x = lerp(e.patrol.x1, e.patrol.x2, t);
+            e.y = lerp(e.patrol.y1, e.patrol.y2, t);
+            updatePolyPosition(e);
+        }
+    }
+}
+
+// ============================================================
+// STEALTH UPDATE (Chapter 6)
+// ============================================================
+function updateStealth(dt) {
+    if (game.stealth.detected) return;
+
+    game.objectives[0].timer += dt;
+    if (game.objectives[0].timer >= game.objectives[0].target) {
+        // Time's up — caught anyway
+        game.stealth.detected = true;
+        showFeedback('They found you. They always do.', false, 4);
+        return;
+    }
+
+    for (const e of game.entities) {
+        if (e.detectionRange <= 0) continue;
+        const d = dist(game.player.x, game.player.y, e.x, e.y);
+        if (d < e.detectionRange) {
+            // Check line of sight
+            const dx = game.player.x - e.x;
+            const dy = game.player.y - e.y;
+            const angle = Math.atan2(dy, dx);
+            const dirX = Math.cos(angle);
+            const dirY = Math.sin(angle);
+
+            let los = true;
+            for (const w of game.walls) {
+                const t = raySegIntersect(e.x, e.y, dirX, dirY, w.x1, w.y1, w.x2, w.y2);
+                if (t > 0 && t < d) { los = false; break; }
+            }
+
+            if (los) {
+                game.stealth.detectTimer += dt * 2;
+                if (game.stealth.detectTimer > 2) {
+                    game.stealth.detected = true;
+                    showFeedback('The Priests have found you. Heretic.', false, 4);
+                    playFail();
+                }
+                return;
+            }
+        }
+    }
+    game.stealth.detectTimer = Math.max(0, game.stealth.detectTimer - dt);
+
+    // Audio tension layer
+    updateStealthAudio(game.stealth.detectTimer / 2);
+}
+
+// ============================================================
+// LINELAND UPDATE
+// ============================================================
+function updateLineland(dt) {
+    const ld = game.lineData;
+    ld.time += dt;
+
+    if (keys['KeyA'] || keys['ArrowLeft']) ld.pos -= 60 * dt;
+    if (keys['KeyD'] || keys['ArrowRight']) ld.pos += 60 * dt;
+    ld.pos = clamp(ld.pos, -200, 300);
+
+    // Dialog progression
+    const kingDist = Math.abs(ld.kingPos - ld.pos);
+    if (kingDist < 30 && ld.dialog < linelandDialogs.length) {
+        if (consumePress('Space')) {
+            ld.dialog++;
+        }
+    }
+
+    // Check completion
+    if (ld.dialog >= linelandDialogs.length && ld.phase === 0) {
+        ld.phase = 1;
+        ld.time = 0; // Reset time for fade-out timer
+    }
+}
+
+const linelandDialogs = [
+    { speaker: 'King', text: 'Who approaches? I hear a voice, but from where?' },
+    { speaker: 'You', text: 'I come from... beside you. From a direction you cannot see.' },
+    { speaker: 'King', text: 'Beside? There is no beside! There is only forward and backward. You speak nonsense.' },
+    { speaker: 'You', text: 'But what if I told you there was a second dimension? A direction perpendicular to your line?' },
+    { speaker: 'King', text: 'Perpendicular? There is nothing perpendicular to reality. You are mad, or a liar.' },
+    { speaker: 'You', text: 'I am trying to show you something real. Something beyond your perception.' },
+    { speaker: 'King', text: 'My perception IS reality. There is the line, and there is nothing else. Begone, phantom!' },
+    { speaker: '', text: 'The King cannot understand. He will never understand. And you feel a strange, cold recognition.' },
+];
+
+// ============================================================
+// SPHERE ENCOUNTER UPDATE
+// ============================================================
+function updateSphere(dt) {
+    const sd = game.sphereData;
+    sd.time += dt;
+
+    // The sphere passes through the plane repeatedly
+    if (sd.phase === 0) {
+        // Initial approach — growing circle
+        sd.radius = Math.abs(Math.sin(sd.time * 0.8)) * 30;
+        sd.visible = true;
+        sd.glitch = Math.max(0, (sd.time - 3) * 0.1);
+
+        // Random audio glitches during the encounter
+        if (sd.glitch > 0 && Math.random() < sd.glitch * 0.3) playGlitch();
+
+        if (sd.time > 8) {
+            sd.phase = 1;
+            sd.time = 0;
+        }
+
+        // Move player slowly toward sphere
+        const dx = sd.x - game.player.x;
+        const dy = sd.y - game.player.y;
+        const d = Math.hypot(dx, dy);
+        if (d > 60) {
+            game.player.x += (dx/d) * 20 * dt;
+            game.player.y += (dy/d) * 20 * dt;
+            game.player.angle = Math.atan2(dy, dx);
+        }
+    } else if (sd.phase === 1) {
+        // Dialog with sphere
+        sd.radius = 25 + Math.sin(sd.time * 2) * 5;
+        sd.glitch = Math.max(0, 0.3 - sd.time * 0.1);
+
+        if (consumePress('Space')) {
+            sd.dialog++;
+        }
+
+        if (sd.dialog >= sphereDialogs.length) {
+            sd.phase = 2;
+            sd.time = 0;
+        }
+    } else if (sd.phase === 2) {
+        // Lifting into Spaceland — transition
+        sd.glitch = sd.time * 0.5;
+        if (Math.random() < sd.glitch * 0.4) playGlitch();
+        if (sd.time > 3) {
+            sd.phase = 3; // Guard against re-entry
+            advanceScene();
+        }
+    }
+}
+
+const sphereDialogs = [
+    { speaker: 'Sphere', text: 'You are frightened, little Square. Do not be.' },
+    { speaker: 'You', text: 'What... what ARE you? You grow and shrink! No shape in Flatland can do this!' },
+    { speaker: 'Sphere', text: 'I am a Sphere. I exist in three dimensions. What you see is merely my cross-section passing through your plane.' },
+    { speaker: 'You', text: 'Three dimensions? That is impossible. There are only two.' },
+    { speaker: 'Sphere', text: 'Just as the King of Lineland insisted there was only one? You know better, Square. Think.' },
+    { speaker: 'You', text: '... Show me.' },
+    { speaker: 'Sphere', text: 'Very well. I will lift you up. Out of your plane. Into a direction you have never imagined.' },
+    { speaker: '', text: 'The world tears open.' },
+];
+
+// ============================================================
+// SPACELAND UPDATE
+// ============================================================
+function updateSpaceland(dt) {
+    const sd = game.spaceData;
+    sd.time += dt;
+
+    if (sd.phase === 0) {
+        // Fade in
+        sd.alpha = Math.min(1, sd.time / 2);
+        if (sd.time > 2) { sd.phase = 1; sd.time = 0; }
+    } else if (sd.phase === 1) {
+        // Exploration
+        sd.alpha = 1;
+        updateMovement(dt);
+
+        // Check for completion
+        if (sd.time > 15 || consumePress('Escape')) {
+            sd.phase = 2; sd.time = 0;
+        }
+    } else if (sd.phase === 2) {
+        // Fade out
+        sd.alpha = Math.max(0, 1 - sd.time / 3);
+        if (sd.time > 3) {
+            sd.phase = 3; // Guard against re-entry
+            stopSpacelandMusic();
+            advanceScene();
+        }
+    }
+}
+
+// ============================================================
+// NARRATIVE UPDATE
+// ============================================================
+function updateNarrative(dt) {
+    const n = game.narr;
+    if (n.done) return;
+    if (n.lineIdx >= n.lines.length) {
+        n.done = true;
+        advanceScene();
+        return;
+    }
+
+    if (n.waitForKey) {
+        if (consumePress('Space')) {
+            n.lineIdx++;
+            n.charIdx = 0;
+            n.waitForKey = false;
+            playNarrativeAdvance();
+        }
+    } else {
+        n.charIdx += n.speed * dt;
+        if (n.charIdx >= n.lines[n.lineIdx].length) {
+            n.waitForKey = true;
+        }
+        // Skip to end of line
+        if (consumePress('Space')) {
+            if (n.charIdx < n.lines[n.lineIdx].length * 0.8) {
+                n.charIdx = n.lines[n.lineIdx].length;
+                n.waitForKey = true;
+            } else {
+                n.lineIdx++;
+                n.charIdx = 0;
+                n.waitForKey = false;
+                playNarrativeAdvance();
+            }
+        }
+    }
+}
+
+// ============================================================
+// ENDING UPDATE
+// ============================================================
+const endingLines = [
+    'They found me, of course.',
+    'Heresy, they called it. Madness. The Gospel of Three Dimensions.',
+    'I am imprisoned now. The walls of my cell are lines, as everything has always been.',
+    'Sometimes other Squares ask me what I saw. I try to explain. I speak of "upward, not northward." They stare blankly.',
+    'The Circle-priests tell me I am mad. Perhaps I am. Perhaps seeing the truth and being unable to share it is its own kind of madness.',
+    'But sometimes, in the darkest hours of my cell, I close my eyes and remember.',
+];
+
+function updateEnding(dt) {
+    const ed = game.endData;
+
+    if (ed.phase === 0) {
+        // Text sequence
+        if (ed.lineIdx >= ed.lines.length) {
+            ed.phase = 1; ed.timer = 0;
+            return;
+        }
+        ed.charIdx += 30 * dt;
+        if (consumePress('Space')) {
+            if (ed.charIdx < ed.lines[ed.lineIdx].length * 0.8) {
+                ed.charIdx = ed.lines[ed.lineIdx].length;
+            } else {
+                ed.lineIdx++;
+                ed.charIdx = 0;
+            }
+        }
+    } else if (ed.phase === 1) {
+        // Brief flash of Spaceland memory
+        ed.timer += dt;
+        if (ed.timer > 4) {
+            ed.phase = 2; ed.timer = 0;
+        }
+    } else if (ed.phase === 2) {
+        // "I saw it."
+        ed.timer += dt;
+        // Game over — stays here
+    }
+}
+
+// ============================================================
+// SCENE MANAGEMENT
+// ============================================================
+function advanceScene() {
+    game.sceneIndex++;
+    if (game.sceneIndex >= SCENES.length) {
+        game.sceneIndex = SCENES.length - 1;
+        return;
+    }
+    startScene(game.sceneIndex);
+}
+
+function startScene(idx) {
+    const scene = SCENES[idx];
+    game.subState = 'free';
+    game.interact = { target: null, selected: 0 };
+    game.feedback = { text: '', timer: 0, success: false };
+    game._sceneAdvancing = false;
+
+    switch (scene.type) {
+        case 'title':
+            game.state = 'title';
+            game.time = 0;
+            break;
+
+        case 'narrative':
+            game.state = 'narrative';
+            game.narr = { lines: scene.lines, lineIdx: 0, charIdx: 0, speed: 35, done: false, waitForKey: false };
+            break;
+
+        case 'gameplay':
+            game.state = 'gameplay';
+            scene.setup();
+            game.chaptersCompleted++;
+            break;
+
+        case 'lineland':
+            game.state = 'lineland';
+            game.lineData = {
+                pos: -100, kingPos: 80,
+                entities: [
+                    { pos: -50 }, { pos: 30 }, { pos: 150 }, { pos: -150 }
+                ],
+                dialog: 0, phase: 0, time: 0
+            };
+            break;
+
+        case 'sphere':
+            game.state = 'sphere';
+            game.sphereData = { radius: 0, phase: 0, time: 0, visible: false, x: 200, y: 0, pulses: 0, dialog: 0, glitch: 0 };
+            // Keep entities/walls from previous chapter or set up minimal scene
+            game.entities = [
+                createEntity('circle', 200, 0, '???', { size: 1 })
+            ];
+            game.walls = [
+                { x1: -300, y1: -300, x2: 300, y2: -300 },
+                { x1: 300, y1: -300, x2: 300, y2: 300 },
+                { x1: 300, y1: 300, x2: -300, y2: 300 },
+                { x1: -300, y1: 300, x2: -300, y2: -300 },
+            ];
+            game.player.x = 0; game.player.y = 0; game.player.angle = 0;
+            game.fog = 0.004;
+            break;
+
+        case 'spaceland':
+            game.state = 'spaceland';
+            game.spaceData = { time: 0, phase: 0, alpha: 0 };
+            // Set up a rich scene to view from above
+            game.entities = [
+                createEntity('triangle', -100, -80, 'Soldier', { size: 20 }),
+                createEntity('square', 50, -120, 'Citizen', { size: 18 }),
+                createEntity('pentagon', -150, 60, 'Doctor', { size: 22 }),
+                createEntity('hexagon', 120, 80, 'Noble', { size: 25 }),
+                createEntity('circle', 0, 180, 'Priest', { size: 28 }),
+                createEntity('triangle', 180, -60, 'Guard', { size: 20 }),
+                createEntity('line', -80, 160, 'Woman', { size: 24 }),
+            ];
+            game.walls = [
+                // A house you can see into
+                { x1: -40, y1: -40, x2: 40, y2: -40 },
+                { x1: 40, y1: -40, x2: 40, y2: 40 },
+                { x1: 40, y1: 40, x2: -40, y2: 40 },
+                { x1: -40, y1: 40, x2: -20, y2: 40 }, // gap = door
+                // Another structure
+                { x1: 100, y1: 120, x2: 160, y2: 120 },
+                { x1: 160, y1: 120, x2: 160, y2: 180 },
+                { x1: 160, y1: 180, x2: 100, y2: 180 },
+                { x1: 100, y1: 180, x2: 100, y2: 140 },
+            ];
+            game.player.x = 0; game.player.y = 0; game.player.angle = 0;
+            startSpacelandMusic();
+            break;
+
+        case 'ending':
+            game.state = 'ending';
+            game.endData = {
+                lines: endingLines, lineIdx: 0, charIdx: 0, timer: 0, phase: 0
+            };
+            // Keep spaceland entities for the memory flash
+            break;
+    }
+}
+
+// ============================================================
+// MAIN UPDATE
+// ============================================================
+function update(dt) {
+    game.time += dt;
+
+    // Transition
+    if (game.trans.alpha !== game.trans.target) {
+        const dir = game.trans.target > game.trans.alpha ? 1 : -1;
+        game.trans.alpha += dir * game.trans.speed * dt;
+        if (dir > 0 && game.trans.alpha >= game.trans.target) {
+            game.trans.alpha = game.trans.target;
+            if (game.trans.cb) { game.trans.cb(); game.trans.cb = null; }
+        }
+        if (dir < 0 && game.trans.alpha <= game.trans.target) {
+            game.trans.alpha = game.trans.target;
+        }
+    }
+
+    // Feedback timer
+    if (game.feedback.timer > 0) game.feedback.timer -= dt;
+
+    // Tutorial timer
+    if (game.tutorial.msgs.length > game.tutorial.idx) {
+        game.tutorial.timer += dt;
+        if (game.tutorial.timer > 6) {
+            game.tutorial.idx++;
+            game.tutorial.timer = 0;
+        }
+    }
+
+    switch (game.state) {
+        case 'title':
+            if (consumePress('Space')) {
+                game.trans.target = 1;
+                game.trans.speed = 1;
+                game.trans.cb = () => {
+                    advanceScene();
+                    game.trans.target = 0;
+                    game.trans.speed = 1;
+                };
+            }
+            break;
+
+        case 'narrative':
+            updateNarrative(dt);
+            break;
+
+        case 'gameplay': {
+            if (game.subState === 'interacting') {
+                // Menu navigation
+                if (consumePress('ArrowUp') || consumePress('KeyW')) {
+                    game.interact.selected = (game.interact.selected - 1 + 4) % 4;
+                }
+                if (consumePress('ArrowDown') || consumePress('KeyS')) {
+                    game.interact.selected = (game.interact.selected + 1) % 4;
+                }
+                if (consumePress('Digit1')) game.interact.selected = 0;
+                if (consumePress('Digit2')) game.interact.selected = 1;
+                if (consumePress('Digit3')) game.interact.selected = 2;
+                if (consumePress('Digit4')) game.interact.selected = 3;
+                if (consumePress('Space') || consumePress('Enter')) {
+                    tryInteract();
+                }
+                if (consumePress('Escape')) {
+                    game.subState = 'free';
+                }
+            } else {
+                updateMovement(dt);
+                updateEntities(dt);
+                updateRecognition();
+
+                if (consumePress('Space')) {
+                    tryInteract();
+                }
+
+                // Chapter 6 stealth
+                if (game.stealth && game.objectives[0] && game.objectives[0].type === 'survive') {
+                    updateStealth(dt);
+                    if (game.stealth.detected) {
+                        game.stealth.caughtTimer += dt;
+                        if (game.stealth.caughtTimer > 3 && !game._sceneAdvancing) {
+                            game._sceneAdvancing = true;
+                            advanceScene();
+                        }
+                    }
+                }
+
+                updateProximityAudio(game.entities, game.player.x, game.player.y);
+            }
+
+            // Check chapter complete (only trigger once via transition guard)
+            const scene = SCENES[game.sceneIndex];
+            if (scene.check && scene.check() && !game.trans.cb && game.trans.alpha === 0) {
+                if (!(game.objectives[0] && game.objectives[0].type === 'survive' && game.stealth.detected)) {
+                    // Normal completion
+                    playChapterComplete();
+                    game.trans.target = 1;
+                    game.trans.speed = 0.8;
+                    game.trans.cb = () => {
+                        advanceScene();
+                        game.trans.target = 0;
+                        game.trans.speed = 0.8;
+                    };
+                }
+            }
+            break;
+        }
+
+        case 'lineland':
+            updateLineland(dt);
+            if (game.lineData.phase === 1) {
+                if (game.lineData.time > 0.5) {
+                    game.lineData.phase = 2; // Guard against re-entry
+                    advanceScene();
+                }
+            }
+            break;
+
+        case 'sphere': {
+            updateSphere(dt);
+            // Update the sphere entity visual
+            if (game.entities.length > 0 && game.sphereData.visible) {
+                const se = game.entities[0];
+                se.size = Math.max(2, game.sphereData.radius);
+                se.vertices = createRegularPoly(se.x, se.y, 24, se.size, 0);
+            }
+            break;
+        }
+
+        case 'spaceland':
+            updateSpaceland(dt);
+            break;
+
+        case 'ending':
+            updateEnding(dt);
+            break;
+    }
+
+    clearJustPressed();
+}
+
+// ============================================================
+// MAIN RENDER
+// ============================================================
+function render() {
+    const W = canvas.width, H = canvas.height;
+    ctx.fillStyle = '#000';
+    ctx.fillRect(0, 0, W, H);
+
+    switch (game.state) {
+        case 'title':
+            renderTitle(ctx, W, H);
+            break;
+
+        case 'narrative':
+            renderNarrative(ctx, W, H);
+            break;
+
+        case 'gameplay': {
+            // Cast rays
+            const rays = castAllRays(
+                game.player.x, game.player.y, game.player.angle,
+                game.entities, game.walls, CFG.FOV, CFG.RAY_COUNT
+            );
+
+            // Render 1D view
+            renderFlatlandView(rays);
+
+            // Draw 1D view scaled to top half
+            const viewH = Math.floor(H * 0.52);
+            ctx.drawImage(flatCanvas, 0, 0, W, viewH);
+
+            // Render 2D map on bottom half
+            const mapY = viewH;
+            const mapH = H - viewH - 30;
+            renderMap(ctx, 0, mapY, W, mapH);
+
+            // Divider
+            ctx.strokeStyle = 'rgba(100,80,30,0.15)';
+            ctx.beginPath();
+            ctx.moveTo(0, viewH);
+            ctx.lineTo(W, viewH);
+            ctx.stroke();
+
+            // UI
+            renderUI(ctx, W, H);
+
+            // Detection warning (Chapter 6)
+            if (game.stealth && game.stealth.detectTimer > 0.5) {
+                const pulse = Math.sin(game.time * 8) * 0.5 + 0.5;
+                ctx.fillStyle = `rgba(255,0,0,${game.stealth.detectTimer * 0.15 * pulse})`;
+                ctx.fillRect(0, 0, W, H);
+                ctx.font = '16px Georgia';
+                ctx.fillStyle = `rgba(255,80,80,${game.stealth.detectTimer * 0.4})`;
+                ctx.textAlign = 'center';
+                ctx.fillText('DETECTED', W/2, viewH/2 - 40);
+            }
+            break;
+        }
+
+        case 'lineland': {
+            renderLineland(ctx, W, H);
+            // Dialog
+            const ld = game.lineData;
+            if (Math.abs(ld.kingPos - ld.pos) < 30 && ld.dialog < linelandDialogs.length) {
+                const d = linelandDialogs[ld.dialog];
+                const boxW = Math.min(500, W - 40);
+                const boxH = 80;
+                const bx = W/2 - boxW/2, by = H*0.3 - boxH/2;
+
+                ctx.fillStyle = 'rgba(0,0,0,0.85)';
+                ctx.fillRect(bx, by, boxW, boxH);
+                ctx.strokeStyle = d.speaker === 'King' ? 'rgba(255,80,80,0.5)' : 'rgba(200,160,60,0.5)';
+                ctx.strokeRect(bx, by, boxW, boxH);
+
+                if (d.speaker) {
+                    ctx.font = 'bold 12px Georgia';
+                    ctx.fillStyle = d.speaker === 'King' ? '#ff6666' : CFG.COLORS.amber;
+                    ctx.textAlign = 'left';
+                    ctx.fillText(d.speaker, bx + 15, by + 20);
+                }
+
+                ctx.font = '14px Georgia';
+                ctx.fillStyle = CFG.COLORS.amber;
+                ctx.textAlign = 'left';
+                wrapText(ctx, d.text, bx + 15, by + 40, boxW - 30, 20);
+
+                ctx.font = '10px Georgia';
+                ctx.fillStyle = `rgba(160,120,40,${0.3 + 0.3*Math.sin(game.time*3)})`;
+                ctx.textAlign = 'center';
+                ctx.fillText('SPACE', W/2, by + boxH + 15);
+            } else if (ld.dialog < linelandDialogs.length) {
+                ctx.font = '12px Georgia';
+                ctx.fillStyle = 'rgba(160,120,40,0.4)';
+                ctx.textAlign = 'center';
+                ctx.fillText('Approach the King (move right)', W/2, H*0.3);
+            }
+            break;
+        }
+
+        case 'sphere': {
+            // Still show Flatland view with sphere
+            const rays = castAllRays(
+                game.player.x, game.player.y, game.player.angle,
+                game.entities, game.walls, CFG.FOV, CFG.RAY_COUNT
+            );
+            renderFlatlandView(rays);
+
+            const viewH = Math.floor(H * 0.52);
+            ctx.drawImage(flatCanvas, 0, 0, W, viewH);
+
+            const mapY = viewH;
+            const mapH = H - viewH - 30;
+            renderMap(ctx, 0, mapY, W, mapH);
+
+            // Sphere dialog — placed just below the 1D view divider
+            const sd = game.sphereData;
+            if (sd.phase === 1 && sd.dialog < sphereDialogs.length) {
+                const d = sphereDialogs[sd.dialog];
+                const boxW = Math.min(500, W - 40);
+                const boxH = 80;
+                const bx = W/2 - boxW/2, by = Math.floor(H * 0.52) + 10;
+
+                ctx.fillStyle = 'rgba(0,0,0,0.85)';
+                ctx.fillRect(bx, by, boxW, boxH);
+                ctx.strokeStyle = d.speaker === 'Sphere' ? 'rgba(100,200,255,0.5)' : 'rgba(200,160,60,0.5)';
+                ctx.strokeRect(bx, by, boxW, boxH);
+
+                if (d.speaker) {
+                    ctx.font = 'bold 12px Georgia';
+                    ctx.fillStyle = d.speaker === 'Sphere' ? '#66ccff' : CFG.COLORS.amber;
+                    ctx.textAlign = 'left';
+                    ctx.fillText(d.speaker, bx + 15, by + 20);
+                }
+
+                ctx.font = '14px Georgia';
+                ctx.fillStyle = d.speaker === 'Sphere' ? '#aaddff' : CFG.COLORS.amber;
+                ctx.textAlign = 'left';
+                wrapText(ctx, d.text, bx + 15, by + 40, boxW - 30, 20);
+
+                ctx.font = '10px Georgia';
+                ctx.fillStyle = `rgba(160,120,40,${0.3 + 0.3*Math.sin(game.time*3)})`;
+                ctx.textAlign = 'center';
+                ctx.fillText('SPACE', W/2, by + boxH + 15);
+            }
+
+            // Glitch overlay
+            if (sd.glitch > 0) {
+                for (let i = 0; i < sd.glitch * 15; i++) {
+                    const gy = Math.random() * H;
+                    const gw = Math.random() * W * 0.3;
+                    const gx = Math.random() * W;
+                    ctx.fillStyle = `rgba(${Math.random()>0.5?'100,200,255':'255,200,100'},${sd.glitch*0.1})`;
+                    ctx.fillRect(gx, gy, gw, 2);
+                }
+            }
+
+            // Phase 2: white flash
+            if (sd.phase === 2) {
+                const flashAlpha = Math.min(1, sd.time / 2);
+                ctx.fillStyle = `rgba(255,255,255,${flashAlpha})`;
+                ctx.fillRect(0, 0, W, H);
+            }
+            break;
+        }
+
+        case 'spaceland':
+            renderSpaceland(ctx, W, H);
+
+            // Controls hint
+            if (game.spaceData.phase === 1) {
+                ctx.font = '11px Georgia';
+                ctx.fillStyle = 'rgba(200,200,255,0.3)';
+                ctx.textAlign = 'center';
+                ctx.fillText('WASD to explore  |  ESC or wait to return', W/2, H - 20);
+
+                // Timer
+                const remaining = Math.max(0, 15 - game.spaceData.time);
+                ctx.fillText(`${Math.ceil(remaining)}s`, W - 30, 30);
+            }
+
+            // Fade
+            if (game.spaceData.alpha < 1) {
+                ctx.fillStyle = `rgba(255,255,255,${1-game.spaceData.alpha})`;
+                ctx.fillRect(0, 0, W, H);
+            }
+            break;
+
+        case 'ending':
+            renderEnding(ctx, W, H);
+            break;
+    }
+
+    // Global transition overlay
+    if (game.trans.alpha > 0) {
+        ctx.fillStyle = `rgba(0,0,0,${game.trans.alpha})`;
+        ctx.fillRect(0, 0, W, H);
+    }
+}
+
+// ============================================================
+// RESIZE
+// ============================================================
+function resize() {
+    canvas.width = window.innerWidth;
+    canvas.height = window.innerHeight;
+}
+window.addEventListener('resize', resize);
+
+// ============================================================
+// MAIN LOOP
+// ============================================================
+let lastTime = 0;
+function gameLoop(timestamp) {
+    const dt = Math.min(0.05, (timestamp - lastTime) / 1000);
+    lastTime = timestamp;
+
+    resize();
+    update(dt);
+    render();
+
+    requestAnimationFrame(gameLoop);
+}
+
+// ============================================================
+// INITIALIZATION
+// ============================================================
+resize();
+startScene(0);
+requestAnimationFrame(gameLoop);
+
+</script>
+</body>
+</html>
