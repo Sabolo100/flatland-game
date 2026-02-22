@@ -701,69 +701,95 @@ function castAllRays(px, py, angle, entities, walls, fov, count) {
 // ============================================================
 function renderFlatlandView(rays) {
     const W = CFG.FLAT_W, H = CFG.FLAT_H;
-    flatCtx.fillStyle = '#000';
-    flatCtx.fillRect(0, 0, W, H);
+    const centerY = H >> 1;
 
-    // Create brightness strip
-    const stripData = stripCtx.createImageData(W, 1);
-    const sd = stripData.data;
+    // Build the full frame in a pixel buffer — no canvas blur at all.
+    // Each column is computed independently, so horizontal positions stay
+    // pixel-accurate regardless of how bright or dim neighbouring columns are.
+    const imageData = flatCtx.createImageData(W, H);
+    const data = imageData.data;
+
+    // Set all alpha to 255 up front
+    for (let i = 3; i < data.length; i += 4) data[i] = 255;
+
+    // Faint ambient horizon line so the plane is visible even in empty space
     for (let x = 0; x < W; x++) {
-        const b = rays.brightness[x];
-        if (b < 0.003) continue;
-        const intensity = Math.min(1, b * 1.3);
-        sd[x*4]   = Math.floor(255 * intensity);
-        sd[x*4+1] = Math.floor((140 + 80*intensity) * intensity);
-        sd[x*4+2] = Math.floor((30 + 40*intensity) * intensity);
-        sd[x*4+3] = 255;
+        const idx = (centerY * W + x) * 4;
+        data[idx] = 18; data[idx+1] = 13; data[idx+2] = 4;
     }
-    stripCtx.putImageData(stripData, 0, 0);
 
-    // Faint horizon
-    flatCtx.strokeStyle = 'rgba(80,60,20,0.15)';
-    flatCtx.beginPath();
-    flatCtx.moveTo(0, H/2);
-    flatCtx.lineTo(W, H/2);
-    flatCtx.stroke();
+    // ---- Horizontal softening pass (5-tap Gaussian, sigma≈2px) ----
+    // Blurs each segment's left/right edges so they fade in and out gently
+    // instead of cutting off with a hard pixel boundary.
+    // Spread is only 2 px each side, so separate segments never merge.
+    const raw = rays.brightness;
+    const smoothB = new Float32Array(W);
+    const kw = [0.06, 0.24, 0.40, 0.24, 0.06];
+    for (let x = 0; x < W; x++) {
+        let s = 0;
+        for (let k = -2; k <= 2; k++)
+            s += raw[Math.max(0, Math.min(W - 1, x + k))] * kw[k + 2];
+        smoothB[x] = s;
+    }
 
-    // Glow layers (outer to inner)
-    flatCtx.save();
-    flatCtx.globalCompositeOperation = 'lighter';
+    // ---- Vertical glow: keep it a true LINE, not a band ----
+    // maxSigma at b=1.0: H*0.009 ≈ 2.4 px → full-brightness extent ≈ ±8 px.
+    // A dim far object (b≈0.35) gets sigma≈0.9 px — essentially one pixel tall.
+    const maxSigma = H * 0.009;
 
-    flatCtx.filter = 'blur(50px)';
-    flatCtx.globalAlpha = 0.15;
-    flatCtx.drawImage(stripCanvas, 0, H/2-60, W, 120);
+    for (let x = 0; x < W; x++) {
+        const b = smoothB[x];
+        if (b < 0.004) continue;
 
-    flatCtx.filter = 'blur(25px)';
-    flatCtx.globalAlpha = 0.35;
-    flatCtx.drawImage(stripCanvas, 0, H/2-25, W, 50);
+        const isWall = (rays.hitEntity[x] === null);
+        const sigma  = Math.max(0.9, b * maxSigma);
+        const extent = Math.min(centerY - 1, Math.ceil(sigma * 3.5));
 
-    flatCtx.filter = 'blur(10px)';
-    flatCtx.globalAlpha = 0.6;
-    flatCtx.drawImage(stripCanvas, 0, H/2-8, W, 16);
+        for (let dy = -extent; dy <= extent; dy++) {
+            const y = centerY + dy;
+            if (y < 0 || y >= H) continue;
 
-    flatCtx.filter = 'blur(3px)';
-    flatCtx.globalAlpha = 1.0;
-    flatCtx.drawImage(stripCanvas, 0, H/2-2, W, 4);
+            const f       = dy / sigma;
+            const falloff = Math.exp(-0.5 * f * f);
+            const val     = Math.min(1, b * falloff * 1.1);
+            if (val < 0.003) continue;
 
-    flatCtx.filter = 'none';
-    flatCtx.globalAlpha = 1.0;
-    flatCtx.drawImage(stripCanvas, 0, H/2, W, 2);
+            const idx = (y * W + x) * 4;
+            let r, g, bl;
+            if (isWall) {
+                // Walls: cool silver-white
+                r  = Math.round((160 + 95 * falloff) * val);
+                g  = Math.round((170 + 85 * falloff) * val);
+                bl = Math.round((185 + 70 * falloff) * val);
+            } else {
+                // Entities: amber edges → near-white at the bright core
+                r  = Math.round(255 * val);
+                g  = Math.round((95 + 135 * falloff) * val);
+                bl = Math.round((12  + 210 * falloff * falloff) * val);
+            }
+            data[idx]   = Math.min(255, data[idx]   + r);
+            data[idx+1] = Math.min(255, data[idx+1] + g);
+            data[idx+2] = Math.min(255, data[idx+2] + bl);
+        }
+    }
 
-    flatCtx.restore();
+    flatCtx.putImageData(imageData, 0, 0);
 
-    // Subtle scanlines
-    flatCtx.fillStyle = 'rgba(0,0,0,0.06)';
+    // Subtle scanlines etched on top
+    flatCtx.fillStyle = 'rgba(0,0,0,0.05)';
     for (let y = 0; y < H; y += 3) flatCtx.fillRect(0, y, W, 1);
 
-    // Camera shake
-    if (game.sphereData.glitch > 0) {
-        const g = game.sphereData.glitch;
-        const shakeX = (Math.random()-0.5) * g * 10;
-        const shakeY = (Math.random()-0.5) * g * 10;
-        const tmp = flatCtx.getImageData(0, 0, W, H);
-        flatCtx.fillStyle = '#000';
-        flatCtx.fillRect(0, 0, W, H);
-        flatCtx.putImageData(tmp, Math.floor(shakeX), Math.floor(shakeY));
+    // Camera shake (sphere encounter only — guard against undefined)
+    if (game.sphereData && game.sphereData.glitch > 0) {
+        const g  = game.sphereData.glitch;
+        const sx = Math.round((Math.random() - 0.5) * g * 10);
+        const sy = Math.round((Math.random() - 0.5) * g * 10);
+        if (sx !== 0 || sy !== 0) {
+            const tmp = flatCtx.getImageData(0, 0, W, H);
+            flatCtx.fillStyle = '#000';
+            flatCtx.fillRect(0, 0, W, H);
+            flatCtx.putImageData(tmp, sx, sy);
+        }
     }
 }
 
@@ -885,35 +911,80 @@ function renderSpaceland(cx, w, h) {
     const t = game.spaceData.time;
     const alpha = game.spaceData.alpha;
 
-    cx.fillStyle = CFG.COLORS.spacelandBg;
+    // Black background — continuous with Flatland's world
+    cx.fillStyle = '#000';
     cx.fillRect(0, 0, w, h);
 
-    // Stars
-    cx.fillStyle = 'rgba(255,255,255,0.3)';
-    for (let i = 0; i < 80; i++) {
-        const sx = ((i * 137.5 + t*3) % w);
-        const sy = ((i * 97.3 + i*i*0.7) % h);
-        cx.fillRect(sx, sy, 1, 1);
+    // Faint grid to convey the plane you're looking DOWN onto
+    cx.strokeStyle = `rgba(120,90,30,${alpha * 0.06})`;
+    cx.lineWidth = 0.5;
+    const gridStep = 40;
+    for (let gx = (w/2) % gridStep; gx < w; gx += gridStep) {
+        cx.beginPath(); cx.moveTo(gx, 0); cx.lineTo(gx, h); cx.stroke();
+    }
+    for (let gy = (h/2) % gridStep; gy < h; gy += gridStep) {
+        cx.beginPath(); cx.moveTo(0, gy); cx.lineTo(w, gy); cx.stroke();
     }
 
-    const scale = 2.5;
-    const centerX = w/2, centerY = h/2;
-    const px = game.player.x, py = game.player.y;
+    // Auto-fit scale: find the bounding box of all entities + walls
+    // and fit everything into 70 % of the smaller screen dimension
+    // so nothing ever overflows.
+    let minX = -60, maxX = 60, minY = -60, maxY = 60;
+    for (const e of game.entities) {
+        for (const v of e.vertices) {
+            minX = Math.min(minX, v.x); maxX = Math.max(maxX, v.x);
+            minY = Math.min(minY, v.y); maxY = Math.max(maxY, v.y);
+        }
+    }
+    for (const wl of game.walls) {
+        minX = Math.min(minX, wl.x1, wl.x2); maxX = Math.max(maxX, wl.x1, wl.x2);
+        minY = Math.min(minY, wl.y1, wl.y2); maxY = Math.max(maxY, wl.y1, wl.y2);
+    }
+    const worldW = maxX - minX + 80; // 40 px padding each side
+    const worldH = maxY - minY + 80;
+    const fitDim = Math.min(w, h) * 0.70;
+    const scale  = fitDim / Math.max(worldW, worldH);
+
+    const centerX = w / 2, centerY = h / 2;
+    const camX = (minX + maxX) / 2;
+    const camY = (minY + maxY) / 2;
+
     function w2s(wx, wy) {
-        return { x: centerX + (wx-px)*scale, y: centerY + (wy-py)*scale };
+        return { x: centerX + (wx - camX) * scale, y: centerY + (wy - camY) * scale };
     }
 
-    // Walls with color
-    cx.strokeStyle = `rgba(200,200,255,${alpha*0.4})`;
-    cx.lineWidth = 2;
+    // Colour palette: muted versions of the SHAPE_COLORS that feel warm
+    const warmCols = [
+        'rgba(200,100,120',  // Line — rose
+        'rgba(210,140,60',   // Triangle — warm orange
+        'rgba(180,160,80',   // Square — golden
+        'rgba(120,180,90',   // Pentagon — sage
+        'rgba(150,130,190',  // Hexagon — lavender
+        'rgba(210,180,80',   // Circle — gold
+    ];
+
+    // ---- Walls ----
+    cx.strokeStyle = `rgba(160,130,60,${alpha * 0.35})`;
+    cx.lineWidth = 1.5;
     for (const wall of game.walls) {
         const p1 = w2s(wall.x1, wall.y1), p2 = w2s(wall.x2, wall.y2);
         cx.beginPath(); cx.moveTo(p1.x, p1.y); cx.lineTo(p2.x, p2.y); cx.stroke();
     }
 
-    // Entities with full color and shape
+    // ---- Entities ----
     for (const e of game.entities) {
-        const col = CFG.SHAPE_COLORS[e.rank] || '#fff';
+        const base = warmCols[e.rank] || 'rgba(200,160,80';
+        const pos  = w2s(e.x, e.y);
+
+        // Subtle radial glow under each shape
+        const glowR = e.size * scale * 1.6;
+        const grd = cx.createRadialGradient(pos.x, pos.y, 0, pos.x, pos.y, glowR);
+        grd.addColorStop(0, base + `,${alpha * 0.12})`);
+        grd.addColorStop(1, base + ',0)');
+        cx.fillStyle = grd;
+        cx.beginPath(); cx.arc(pos.x, pos.y, glowR, 0, Math.PI * 2); cx.fill();
+
+        // Shape outline
         cx.beginPath();
         const v0 = w2s(e.vertices[0].x, e.vertices[0].y);
         cx.moveTo(v0.x, v0.y);
@@ -922,56 +993,68 @@ function renderSpaceland(cx, w, h) {
             cx.lineTo(v.x, v.y);
         }
         cx.closePath();
-        cx.fillStyle = col + '40';
+
+        // Semi-transparent fill
+        cx.fillStyle = base + `,${alpha * 0.18})`;
         cx.fill();
-        cx.strokeStyle = col;
-        cx.lineWidth = 2;
+        cx.strokeStyle = base + `,${alpha * 0.7})`;
+        cx.lineWidth = 1.5;
         cx.stroke();
 
-        // Label
-        const pos = w2s(e.x, e.y);
-        cx.font = '12px Georgia';
-        cx.fillStyle = `rgba(255,255,255,${alpha*0.8})`;
-        cx.textAlign = 'center';
-        cx.fillText(e.name, pos.x, pos.y - e.size*scale - 8);
-        cx.font = '10px Georgia';
-        cx.fillStyle = col;
-        cx.fillText(CFG.RANK_NAMES[e.rank], pos.x, pos.y + e.size*scale + 14);
-
-        // Interior lines — you can SEE INSIDE
+        // Interior lines — the revelation: you can SEE INSIDE
         if (e.sides >= 3 && e.sides <= 12) {
-            cx.strokeStyle = col + '30';
+            cx.strokeStyle = base + `,${alpha * 0.10})`;
             cx.lineWidth = 0.5;
             for (let i = 0; i < e.vertices.length; i++) {
                 const vi = w2s(e.vertices[i].x, e.vertices[i].y);
                 cx.beginPath(); cx.moveTo(pos.x, pos.y); cx.lineTo(vi.x, vi.y); cx.stroke();
             }
         }
+
+        // Name + rank label
+        cx.font = '11px Georgia';
+        cx.fillStyle = base + `,${alpha * 0.75})`;
+        cx.textAlign = 'center';
+        cx.fillText(e.name, pos.x, pos.y - e.size * scale - 6);
+        cx.font = '9px Georgia';
+        cx.fillStyle = `rgba(160,140,80,${alpha * 0.45})`;
+        cx.fillText(CFG.RANK_NAMES[e.rank], pos.x, pos.y + e.size * scale + 12);
     }
 
-    // Player from above
+    // ---- Player (you, from above) ----
     cx.save();
-    cx.translate(centerX, centerY);
-    cx.fillStyle = '#3399ff';
-    cx.strokeStyle = '#66ccff';
-    cx.lineWidth = 2;
-    const ps = 12;
+    cx.translate(centerX + (game.player.x - camX) * scale,
+                 centerY + (game.player.y - camY) * scale);
+    const ps = 8;
+    cx.fillStyle   = `rgba(212,160,80,${alpha * 0.9})`;
+    cx.strokeStyle = `rgba(255,200,100,${alpha})`;
+    cx.lineWidth = 1.5;
     cx.fillRect(-ps/2, -ps/2, ps, ps);
     cx.strokeRect(-ps/2, -ps/2, ps, ps);
     cx.restore();
 
-    // "You can see everything" text
+    // ---- Radial vignette to keep focus centred ----
+    const vigR = Math.min(w, h) * 0.52;
+    const vig = cx.createRadialGradient(centerX, centerY, vigR * 0.6, centerX, centerY, vigR * 1.4);
+    vig.addColorStop(0, 'rgba(0,0,0,0)');
+    vig.addColorStop(1, 'rgba(0,0,0,0.85)');
+    cx.fillStyle = vig;
+    cx.fillRect(0, 0, w, h);
+
+    // ---- Revelation text ----
     if (t < 5) {
-        cx.font = '24px Georgia';
-        cx.fillStyle = `rgba(255,255,255,${Math.min(1, t) * (1 - Math.max(0, (t-3)/2))})`;
+        const a = Math.min(1, t) * Math.max(0, 1 - (t - 3) / 2);
+        cx.font = '22px Georgia';
+        cx.fillStyle = `rgba(212,170,80,${a})`;
         cx.textAlign = 'center';
-        cx.fillText('You can see.', w/2, 60);
+        cx.fillText('You can see.', w/2, 50);
     }
     if (t > 3 && t < 10) {
-        cx.font = '16px Georgia';
-        cx.fillStyle = `rgba(200,200,255,${Math.min(1, (t-3)/2) * (1 - Math.max(0, (t-8)/2))})`;
+        const a = Math.min(1, (t - 3) / 2) * Math.max(0, 1 - (t - 8) / 2);
+        cx.font = '14px Georgia';
+        cx.fillStyle = `rgba(180,150,70,${a * 0.8})`;
         cx.textAlign = 'center';
-        cx.fillText('You can see inside everything.', w/2, 90);
+        cx.fillText('You can see inside everything.', w/2, 78);
     }
 }
 
